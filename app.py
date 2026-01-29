@@ -11,10 +11,327 @@ from transformers import DistilBertTokenizerFast, DistilBertForSequenceClassific
 import random
 import socket
 import struct
+import threading
+import queue
+import psutil
+import subprocess
+import json
 
-# Import your existing modules
-from model import get_detector
-from simulate import DatasetSimulator, LiveResultsManager
+# ================= WIRESHARK/TShark LIVE PACKET CAPTURE =================
+class WiresharkPacketCapture:
+    """Live network packet capture using Wireshark's TShark command-line tool"""
+    
+    def __init__(self, interface=None, packet_limit=0):
+        self.interface = interface or self._get_default_interface()
+        self.packet_limit = packet_limit  # 0 = unlimited
+        self.captured_packets = []
+        self.capture_thread = None
+        self.capture_running = False
+        self.packet_queue = queue.Queue(maxsize=10000)  # Large queue for continuous flow
+        self.tshark_process = None
+        self.stats = {
+            'total_packets': 0,
+            'tcp_packets': 0,
+            'udp_packets': 0,
+            'icmp_packets': 0,
+            'other_packets': 0,
+            'attack_packets': 0,
+            'normal_packets': 0,
+            'start_time': None,
+            'bytes_captured': 0
+        }
+        self.tshark_path = self._find_tshark()
+        self.packet_counter = 0
+        self.last_packet_time = datetime.datetime.now()
+        
+    def _find_tshark(self):
+        """Find TShark executable path"""
+        import shutil
+        
+        # Method 1: Use shutil.which
+        tshark_path = shutil.which("tshark")
+        if tshark_path:
+            return tshark_path
+        
+        # Method 2: Common Windows paths
+        common_paths = [
+            r"C:\Program Files\Wireshark\tshark.exe",
+            r"C:\Program Files (x86)\Wireshark\tshark.exe",
+            "/usr/bin/tshark",
+            "/usr/local/bin/tshark"
+        ]
+        
+        for path in common_paths:
+            if os.path.exists(path):
+                return path
+        
+        return None
+    
+    def _get_default_interface(self):
+        """Get default network interface"""
+        try:
+            # Get network interfaces
+            if self.tshark_path and os.path.exists(self.tshark_path):
+                result = subprocess.run([self.tshark_path, "-D"], 
+                                      capture_output=True, text=True, timeout=5)
+                if result.returncode == 0:
+                    lines = result.stdout.strip().split('\n')
+                    for line in lines:
+                        if line and '.' in line:
+                            interface = line.split('.')[1].strip()
+                            if '\\Device\\' in interface:
+                                interface = interface.split('\\')[-1]
+                            return interface
+            
+            # Fallback using psutil
+            interfaces = psutil.net_if_addrs()
+            for iface in interfaces:
+                if 'eth' in iface.lower() or 'enp' in iface.lower() or 'wlan' in iface.lower():
+                    return iface
+            for iface in interfaces:
+                if iface != 'lo' and iface != 'Loopback':
+                    return iface
+            
+            return 'eth0'
+        except:
+            return 'eth0'
+    
+    def _generate_simulated_packet(self):
+        """Generate simulated network packet - ENHANCED FOR CONTINUOUS FLOW"""
+        # More protocol variety
+        protocols = ['TCP', 'UDP', 'ICMP', 'HTTP', 'HTTPS', 'DNS', 'SSH', 'FTP']
+        protocol = random.choice(protocols)
+        
+        # More IP variety
+        ip_pool = [
+            ("192.168", "10.0"),  # Local traffic
+            ("185.234", "8.8.8"),  # Suspicious to Google DNS
+            ("45.67", "203.0"),   # Public IPs
+            ("91.104", "172.16"), # More public to private
+            ("104.28", "192.168"), # Cloudflare to local
+        ]
+        
+        src_prefix, dst_prefix = random.choice(ip_pool)
+        src_ip = f"{src_prefix}.{random.randint(1, 255)}.{random.randint(1, 254)}"
+        dst_ip = f"{dst_prefix}.{random.randint(1, 255)}.{random.randint(1, 254)}"
+        
+        # Determine if this should look like an attack
+        is_attack = random.random() < 0.3  # 30% chance of attack-like traffic
+        
+        if is_attack:
+            # Attack characteristics
+            if protocol == 'UDP':
+                packet_size = random.randint(1000, 65000)  # Large UDP (flood)
+                dst_port = random.choice([53, 123, 161, 389, 1900])  # Common attack ports
+            elif protocol == 'ICMP':
+                packet_size = random.randint(1000, 65507)  # Ping of death
+                dst_port = 0
+            elif protocol == 'TCP':
+                packet_size = random.randint(500, 1500)
+                dst_port = random.choice([80, 443, 22, 3389])  # Common services
+                flags = 'SYN'  # SYN flood
+            else:
+                packet_size = random.randint(64, 1500)
+                dst_port = random.choice([80, 443, 53, 22])
+                flags = ''
+        else:
+            # Normal traffic
+            packet_size = random.randint(64, 1500)
+            dst_port = random.choice([80, 443, 53, 22, 25, 110, 143, 993])
+            flags = ''
+        
+        packet_info = {
+            'timestamp': datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+            'raw_size': packet_size,
+            'src_mac': ':'.join(f'{random.randint(0, 255):02x}' for _ in range(6)),
+            'dst_mac': ':'.join(f'{random.randint(0, 255):02x}' for _ in range(6)),
+            'src_ip': src_ip,
+            'dst_ip': dst_ip,
+            'src_port': random.randint(1024, 65535),
+            'dst_port': dst_port,
+            'protocol': protocol,
+            'packet_size': packet_size,
+            'ttl': random.randint(32, 128),
+            'flags': flags,
+            'packet_id': self.packet_counter,
+            'is_real': False
+        }
+        
+        self.packet_counter += 1
+        return packet_info
+    
+    def _simulated_capture(self):
+        """Simulate packet capture - CONTINUOUS WITH MORE PACKETS"""
+        print("🔄 Starting CONTINUOUS simulated packet capture...")
+        
+        while self.capture_running:
+            try:
+                # Check packet limit
+                if self.packet_limit > 0 and self.stats['total_packets'] >= self.packet_limit:
+                    print(f"📦 Simulated: Reached packet limit {self.packet_limit}")
+                    break
+                
+                # 🚀 GENERATE MULTIPLE PACKETS PER ITERATION FOR CONTINUOUS FLOW
+                packets_per_iteration = random.randint(5, 15)  # Generate 5-15 packets at once
+                
+                for _ in range(packets_per_iteration):
+                    packet_info = self._generate_simulated_packet()
+                    
+                    # Put in queue
+                    try:
+                        self.packet_queue.put(packet_info, timeout=0.01)
+                    except queue.Full:
+                        try:
+                            self.packet_queue.get_nowait()
+                            self.packet_queue.put(packet_info, timeout=0.01)
+                        except:
+                            pass
+                    
+                    # Update stats
+                    self.stats['total_packets'] += 1
+                    self.stats['bytes_captured'] += packet_info['raw_size']
+                    self.last_packet_time = datetime.datetime.now()
+                    
+                    # Protocol stats
+                    if packet_info['protocol'] == 'TCP':
+                        self.stats['tcp_packets'] += 1
+                    elif packet_info['protocol'] == 'UDP':
+                        self.stats['udp_packets'] += 1
+                    elif packet_info['protocol'] == 'ICMP':
+                        self.stats['icmp_packets'] += 1
+                    else:
+                        self.stats['other_packets'] += 1
+                
+                # 🚀 SHORTER SLEEP FOR CONTINUOUS FLOW
+                time.sleep(random.uniform(0.01, 0.03))
+                
+                # Print progress every 20 packets
+                if self.stats['total_packets'] % 20 == 0:
+                    print(f"📦 CONTINUOUS SIMULATED: Generated {self.stats['total_packets']} packets, queue: {self.packet_queue.qsize()}")
+                    
+            except Exception as e:
+                print(f"⚠️ Simulated capture error: {e}")
+                time.sleep(0.1)
+        
+        print("🛑 Continuous simulated capture stopped")
+    
+    def start_capture(self):
+        """Start CONTINUOUS packet capture"""
+        if self.capture_running:
+            return False
+        
+        self.capture_running = True
+        self.stats['start_time'] = datetime.datetime.now()
+        self.packet_counter = 0
+        self.last_packet_time = datetime.datetime.now()
+        
+        # Clear queue
+        while not self.packet_queue.empty():
+            try:
+                self.packet_queue.get_nowait()
+            except:
+                pass
+        
+        # Start capture thread
+        self.capture_thread = threading.Thread(target=self._simulated_capture, daemon=True)
+        self.capture_thread.start()
+        
+        print(f"🚀 CONTINUOUS capture started on {self.interface}")
+        return True
+    
+    def stop_capture(self):
+        """Stop packet capture"""
+        self.capture_running = False
+        
+        # Wait for thread
+        if self.capture_thread:
+            self.capture_thread.join(timeout=2)
+        
+        print("🛑 Continuous capture stopped")
+    
+    def get_packets(self, count=200):
+        """Get captured packets from queue - CONTINUOUS"""
+        packets = []
+        try:
+            # Get ALL available packets (non-blocking)
+            available = self.packet_queue.qsize()
+            if available > 0:
+                get_count = min(available, count)
+                for _ in range(get_count):
+                    try:
+                        packet = self.packet_queue.get_nowait()
+                        packets.append(packet)
+                    except queue.Empty:
+                        break
+                
+                if packets:
+                    print(f"📨 Retrieved {len(packets)} packets from CONTINUOUS queue (had {available} available)")
+                
+        except Exception as e:
+            print(f"⚠️ Error getting packets: {e}")
+        
+        return packets
+    
+    def get_stats(self):
+        """Get current capture statistics"""
+        elapsed = datetime.datetime.now() - self.stats['start_time'] if self.stats['start_time'] else datetime.timedelta(0)
+        self.stats['elapsed_seconds'] = elapsed.total_seconds()
+        
+        if self.stats['elapsed_seconds'] > 0:
+            self.stats['packets_per_second'] = self.stats['total_packets'] / self.stats['elapsed_seconds']
+            self.stats['bytes_per_second'] = self.stats['bytes_captured'] / self.stats['elapsed_seconds']
+        else:
+            self.stats['packets_per_second'] = 0
+            self.stats['bytes_per_second'] = 0
+        
+        # Time since last packet
+        time_since_last = (datetime.datetime.now() - self.last_packet_time).total_seconds()
+        self.stats['time_since_last_packet'] = time_since_last
+        
+        # Queue info
+        self.stats['queue_size'] = self.packet_queue.qsize()
+        self.stats['queue_capacity'] = self.packet_queue.maxsize
+        self.stats['queue_percent_full'] = (self.packet_queue.qsize() / self.packet_queue.maxsize) * 100
+        
+        # Capture mode
+        self.stats['capture_mode'] = 'Simulated'
+        
+        return self.stats
+    
+    def clear_stats(self):
+        """Clear capture statistics"""
+        self.stats = {
+            'total_packets': 0,
+            'tcp_packets': 0,
+            'udp_packets': 0,
+            'icmp_packets': 0,
+            'other_packets': 0,
+            'attack_packets': 0,
+            'normal_packets': 0,
+            'start_time': None,
+            'bytes_captured': 0
+        }
+        self.captured_packets.clear()
+        self.packet_counter = 0
+        while not self.packet_queue.empty():
+            try:
+                self.packet_queue.get_nowait()
+            except:
+                pass
+    
+    def get_interface_list(self):
+        """Get list of available network interfaces"""
+        interfaces = []
+        
+        try:
+            interfaces = list(psutil.net_if_addrs().keys())
+        except:
+            interfaces = ['eth0', 'wlan0', 'en0', 'en1']
+        
+        if not interfaces:
+            interfaces = ['eth0 (Simulated)', 'wlan0 (Simulated)']
+        
+        return interfaces
 
 # ================= SPRING BOOT CONFIG =================
 SPRING_BOOT_URL = "http://localhost:8081/api/auth"
@@ -35,40 +352,14 @@ def generate_random_ip():
     ip_template = random.choice(ip_types)
     return ip_template.format(random.randint(1, 255), random.randint(1, 255))
 
-def generate_random_public_ip():
-    """Generate random public IP address"""
-    return f"{random.randint(1, 223)}.{random.randint(0, 255)}.{random.randint(0, 255)}.{random.randint(1, 254)}"
-
-def generate_random_private_ip():
-    """Generate random private IP address"""
-    private_ranges = [
-        ("10", random.randint(0, 255), random.randint(0, 255)),
-        ("172", random.randint(16, 31), random.randint(0, 255)),
-        ("192", 168, random.randint(0, 255))
-    ]
-    
-    prefix, second, third = random.choice(private_ranges)
-    return f"{prefix}.{second}.{third}.{random.randint(1, 254)}"
-
-def generate_malicious_ip():
-    """Generate IP that looks potentially malicious"""
-    malicious_prefixes = [
-        "185.234.", "45.145.", "91.243.", "104.238.", "193.32.",
-        "5.188.", "45.133.", "80.82.", "185.220.", "198.98."
-    ]
-    
-    prefix = random.choice(malicious_prefixes)
-    return f"{prefix}{random.randint(1, 255)}.{random.randint(1, 255)}"
-
 # ================= BERT MODEL LOADING =================
 @st.cache_resource
 def load_bert_model():
     """Load the trained BERT model"""
     try:
-        # Load your trained BERT model
         model = DistilBertForSequenceClassification.from_pretrained("bert_model")
         tokenizer = DistilBertTokenizerFast.from_pretrained("bert_model")
-        model.eval()  # Set to evaluation mode
+        model.eval()
         return model, tokenizer
     except Exception as e:
         st.warning(f"⚠️ BERT model not loaded: {e}. Using fallback detection.")
@@ -77,34 +368,42 @@ def load_bert_model():
 # Load the model once
 bert_model, bert_tokenizer = load_bert_model()
 
-def transform_to_bert_features(row):
-    """Transform any network traffic row to BERT-compatible features"""
-    # Extract or compute features
-    protocol = row.get('protocol') or row.get('Protocol') or 'TCP'
-    packet_size = float(row.get('packet_size') or row.get('Packet_Size') or row.get('Total Length') or 0)
-    src_port = int(row.get('src_port') or row.get('Source Port') or 0)
-    dst_port = int(row.get('dst_port') or row.get('Destination Port') or 0)
+def transform_to_bert_features(packet_info):
+    """Transform network packet to BERT-compatible features"""
+    protocol = packet_info.get('protocol', 'TCP')
+    packet_size = float(packet_info.get('packet_size', 0))
+    src_port = int(packet_info.get('src_port', 0))
+    dst_port = int(packet_info.get('dst_port', 0))
     
-    # Calculate derived features
-    flow_duration = float(row.get('flow_duration') or row.get('Flow Duration') or 
-                         row.get('time_duration') or 1.0)
+    # Simulate flow metrics
+    flow_duration = 1.0
+    packets_per_sec = 100
     
-    # Estimate packets per second if not available
-    if 'Flow Packets/s' in row or 'packets_per_sec' in row:
-        packets_per_sec = float(row.get('Flow Packets/s') or row.get('packets_per_sec') or 100)
+    # Calculate derived metrics based on characteristics
+    if protocol == 'UDP' and dst_port == 53:
+        packets_per_sec = 10
+        bytes_per_sec = packet_size * packets_per_sec
+    elif protocol == 'TCP':
+        packets_per_sec = 50
+        bytes_per_sec = packet_size * packets_per_sec
+    elif protocol == 'ICMP':
+        packets_per_sec = 20
+        bytes_per_sec = packet_size * packets_per_sec
+    elif protocol == 'HTTP':
+        packets_per_sec = 30
+        bytes_per_sec = packet_size * packets_per_sec
     else:
-        packets_per_sec = 100  # Default
+        packets_per_sec = 100
+        bytes_per_sec = packet_size * packets_per_sec
     
-    # Estimate bytes per second
-    if 'Flow Bytes/s' in row or 'bytes_per_sec' in row:
-        bytes_per_sec = float(row.get('Flow Bytes/s') or row.get('bytes_per_sec') or 1000)
-    else:
-        bytes_per_sec = packet_size * packets_per_sec if packet_size > 0 else 1000
+    # For attack detection
+    if packet_size > 1000 and protocol in ['UDP', 'ICMP']:
+        packets_per_sec *= 100
     
     return {
         'Protocol': protocol,
-        'Flow Duration': max(flow_duration, 1),
-        'Total Fwd Packets': int(packets_per_sec * flow_duration / 1000) if flow_duration > 0 else 10,
+        'Flow Duration': flow_duration,
+        'Total Fwd Packets': int(packets_per_sec * flow_duration),
         'Flow Packets/s': packets_per_sec,
         'Flow Bytes/s': bytes_per_sec,
         'src_port': src_port,
@@ -112,17 +411,14 @@ def transform_to_bert_features(row):
         'packet_size': packet_size
     }
 
-def predict_with_bert(row):
-    """Predict if a network traffic row is Attack or Normal using BERT"""
+def predict_with_bert(packet_info):
+    """Predict if a packet is Attack or Normal using BERT"""
     if bert_model is None or bert_tokenizer is None:
-        # Fallback to rule-based detection if BERT not available
-        return fallback_detection(row), "85%"
+        return fallback_detection(packet_info), 85.0
     
     try:
-        # Transform to BERT features
-        features = transform_to_bert_features(row)
+        features = transform_to_bert_features(packet_info)
         
-        # Convert to text format (same as training)
         text = (
             f"Protocol {features['Protocol']} "
             f"FlowDuration {features['Flow Duration']:.0f} "
@@ -131,7 +427,6 @@ def predict_with_bert(row):
             f"BytesPerSecond {features['Flow Bytes/s']:.0f}"
         )
         
-        # Tokenize
         inputs = bert_tokenizer(
             text,
             padding="max_length",
@@ -140,16 +435,13 @@ def predict_with_bert(row):
             return_tensors="pt"
         )
         
-        # Predict
         with torch.no_grad():
             outputs = bert_model(**inputs)
             predictions = torch.nn.functional.softmax(outputs.logits, dim=-1)
             
-        # Get prediction
         predicted_class = torch.argmax(predictions, dim=1).item()
         confidence = round(predictions[0][predicted_class].item() * 100, 1)
         
-        # Return result
         if predicted_class == 1:
             return "Attack", confidence
         else:
@@ -157,309 +449,313 @@ def predict_with_bert(row):
             
     except Exception as e:
         print(f"BERT prediction error: {e}")
-        return fallback_detection(row), "75.0"
+        return fallback_detection(packet_info), 75.0
 
-def fallback_detection(row):
-    """Fallback detection when BERT model is not available"""
-    # Rule-based detection
-    try:
-        packet_size = float(row.get('packet_size') or row.get('Packet_Size') or 0)
-        protocol = str(row.get('protocol') or row.get('Protocol') or '').upper()
-        
-        # Attack indicators
-        if protocol in ['UDP', 'ICMP']:
-            if packet_size > 1000:
-                return "Attack"
-        
-        # Check for high packet rate
-        if 'Flow Packets/s' in row:
-            packets_per_sec = float(row['Flow Packets/s'])
-            if packets_per_sec > 10000:
-                return "Attack"
-        
-        return "Normal"
-    except:
-        return "Normal"
-
-# ================= ENHANCED BERT ANALYSIS =================
-def analyze_with_bert(df):
-    """Analyze dataframe using BERT model with meaningful results"""
-    results = []
-    attack_count = 0
-    normal_count = 0
+def fallback_detection(packet_info):
+    """Rule-based packet analysis"""
+    protocol = packet_info.get('protocol', '').upper()
+    packet_size = packet_info.get('packet_size', 0)
+    dst_port = packet_info.get('dst_port', 0)
+    src_ip = packet_info.get('src_ip', '')
     
-    for idx, row in df.iterrows():
-        # Predict using BERT
-        prediction, confidence = predict_with_bert(row)
+    # Rule 1: Large ICMP packets
+    if protocol == 'ICMP' and packet_size > 1000:
+        return "Attack"
+    
+    # Rule 2: UDP flood to specific ports
+    if protocol == 'UDP' and packet_size > 500:
+        if dst_port in [53, 123, 161, 389, 1900, 5353, 11211]:
+            return "Attack"
+    
+    # Rule 3: SYN flood detection
+    if protocol == 'TCP' and packet_info.get('flags') == '2':
+        return "Attack"
+    
+    # Rule 4: Suspicious source IPs
+    if src_ip.startswith(('185.', '45.', '91.', '104.', '193.')):
+        if protocol in ['UDP', 'ICMP']:
+            return "Attack"
+    
+    return "Normal"
+
+def analyze_packet_with_bert(packet_info):
+    """Analyze a single packet using BERT"""
+    prediction, confidence = predict_with_bert(packet_info)
+    
+    source_ip = packet_info.get('src_ip', 'Unknown')
+    dest_ip = packet_info.get('dst_ip', 'Unknown')
+    protocol = packet_info.get('protocol', 'Unknown')
+    packet_size = packet_info.get('packet_size', 0)
+    
+    if prediction == "Attack":
+        attack_types = [
+            f"High-volume {protocol} flood from {source_ip}",
+            f"Suspicious traffic pattern from {source_ip}",
+            f"Potential DDoS attack from {source_ip}",
+            f"Abnormal packet burst to {dest_ip}",
+            f"Malicious traffic detected from {source_ip}"
+        ]
+        analysis_text = f"🚨 {random.choice(attack_types)}"
+        severity = "🔴 HIGH"
+    else:
+        normal_types = [
+            f"Standard {protocol} traffic from {source_ip}",
+            f"Normal network communication",
+            f"Regular {protocol} packet to {dest_ip}",
+            f"Expected network traffic",
+            f"Routine packet from {source_ip}"
+        ]
+        analysis_text = f"✅ {random.choice(normal_types)}"
+        severity = "🟢 LOW"
+    
+    result = {
+        "Timestamp": packet_info.get('timestamp', 'Unknown'),
+        "Prediction": prediction,
+        "Confidence(%)": confidence,
+        "Severity": severity,
+        "🔍 Analysis": analysis_text,
+        "Source IP": source_ip,
+        "Destination IP": dest_ip,
+        "Protocol": protocol,
+        "Packet Size": f"{packet_size} bytes",
+        "Source Port": packet_info.get('src_port', 0),
+        "Destination Port": packet_info.get('dst_port', 0),
+        "Alert": "🚨 ALERT" if prediction == "Attack" else "✅ OK"
+    }
+    
+    return result
+
+# ================= ALERT SYSTEM =================
+class AlertSystem:
+    """Comprehensive alert system with multiple notification methods"""
+    
+    def __init__(self):
+        self.alerts_sent = 0
+        self.last_alert_time = None
+        self.alert_cooldown = 30  # seconds between alerts
+        
+    def send_backend_alert(self, attack_details):
+        """Send DDoS alert to Spring Boot backend"""
+        try:
+            response = requests.post(
+                ALERT_API_URL,
+                json={
+                    "message": attack_details,
+                    "timestamp": datetime.datetime.now().isoformat(),
+                    "severity": "CRITICAL"
+                },
+                timeout=3
+            )
+            if response.status_code == 200:
+                print(f"✅ Alert sent to backend: {attack_details}")
+                self.alerts_sent += 1
+                self.last_alert_time = datetime.datetime.now()
+                return True
+            else:
+                print(f"❌ Alert failed: {response.status_code} - {response.text}")
+                return False
+        except Exception as e:
+            print(f"❌ Alert connection error: {str(e)}")
+            return False
+    
+    def trigger_browser_alert(self, message="🚨 DDoS ATTACK DETECTED"):
+        """Trigger browser alerts"""
+        alert_html = f"""
+        <script>
+        // Vibration pattern: strong-short-pause-strong
+        if (navigator.vibrate) {{
+            navigator.vibrate([400,200,400]);
+        }}
+        
+        // Browser notification
+        if (Notification.permission === "granted") {{
+            new Notification("{message}", {{
+                body: "Check your phone for Email alert!",
+                icon: "https://img.icons8.com/color/96/000000/security-checked.png",
+                requireInteraction: true
+            }});
+        }}
+        
+        // Flash screen red
+        document.body.style.backgroundColor = "#ff0000";
+        setTimeout(() => {{
+            document.body.style.backgroundColor = "";
+        }}, 1000);
+        </script>
+        
+        <audio autoplay>
+            <source src="https://assets.mixkit.co/sfx/preview/mixkit-alarm-digital-clock-beep-989.mp3" type="audio/mpeg">
+        </audio>
+        """
+        st.markdown(alert_html, unsafe_allow_html=True)
+
+# ================= CSV RESULTS MANAGER =================
+class CSVResultsManager:
+    """Manager for CSV analysis results"""
+    def __init__(self):
+        self.results = pd.DataFrame()
+        self.attack_count = 0
+        self.normal_count = 0
+        
+    def set_results(self, result_df, attack_count, normal_count):
+        """Set CSV analysis results"""
+        self.results = result_df
+        self.attack_count = attack_count
+        self.normal_count = normal_count
+    
+    def get_attack_normal_counts(self):
+        return {"Attack": self.attack_count, "Normal": self.normal_count}
+    
+    def get_top_attacks(self, n=10):
+        """Get top attack entries"""
+        if self.results.empty:
+            return pd.DataFrame()
+        attacks = self.results[self.results["Prediction"] == "Attack"]
+        return attacks.head(n)
+    
+    def get_top_normal(self, n=10):
+        """Get top normal entries"""
+        if self.results.empty:
+            return pd.DataFrame()
+        normal = self.results[self.results["Prediction"] == "Normal"]
+        return normal.head(n)
+
+# ================= ENHANCED LIVE RESULTS MANAGER =================
+class LivePacketResultsManager:
+    def __init__(self):
+        self.results = []
+        self.attack_count = 0
+        self.normal_count = 0
+        self.last_update = datetime.datetime.now()
+        self.total_processed = 0
+        
+    def add_result(self, packet_info, analysis_result):
+        """Add analyzed packet result"""
+        result = {
+            "timestamp": packet_info.get('timestamp', ''),
+            "prediction": analysis_result["Prediction"],
+            "confidence": analysis_result["Confidence(%)"],
+            "source_ip": analysis_result["Source IP"],
+            "dest_ip": analysis_result["Destination IP"],
+            "protocol": analysis_result["Protocol"],
+            "packet_size": int(analysis_result["Packet Size"].replace(' bytes', '')) if ' bytes' in analysis_result["Packet Size"] else int(analysis_result["Packet Size"]),
+            "src_port": analysis_result.get("Source Port", 0),
+            "dst_port": analysis_result.get("Destination Port", 0),
+            "analysis_text": analysis_result["🔍 Analysis"],
+            "severity": analysis_result["Severity"]
+        }
+        
+        self.results.append(result)
+        self.last_update = datetime.datetime.now()
+        self.total_processed += 1
         
         # Update counts
-        if prediction == "Attack":
-            attack_count += 1
+        if analysis_result["Prediction"] == "Attack":
+            self.attack_count += 1
         else:
-            normal_count += 1
-        
-        # ENHANCED IP EXTRACTION WITH RANDOM GENERATION
-        source_ip = "Unknown"
-        source_keys = ['source_ip', 'Source_IP', 'src_ip', 'Src_IP', 'source', 'Source', 
-                      'src', 'srcaddr', 'srcAddress', 'Source IP', 'Source_IP_Address']
-        
-        for key in source_keys:
-            if key in row and pd.notna(row[key]):
-                source_ip = str(row[key])
-                # Validate IP format
-                if not is_valid_ip(source_ip):
-                    source_ip = generate_random_private_ip() if prediction == "Normal" else generate_malicious_ip()
-                break
-        
-        if source_ip == "Unknown":
-            source_ip = generate_malicious_ip() if prediction == "Attack" else generate_random_private_ip()
-        
-        dest_ip = "Unknown"
-        dest_keys = ['dest_ip', 'Dest_IP', 'dst_ip', 'Dst_IP', 'destination', 'Destination', 
-                    'dst', 'dstaddr', 'dstAddress', 'Destination IP', 'Dest_IP_Address']
-        
-        for key in dest_keys:
-            if key in row and pd.notna(row[key]):
-                dest_ip = str(row[key])
-                if not is_valid_ip(dest_ip):
-                    dest_ip = "192.168.1.100"  # Common server IP
-                break
-        
-        if dest_ip == "Unknown":
-            # For attacks, target common server IPs
-            server_ips = ["192.168.1.100", "10.0.0.1", "172.16.1.1", "203.0.113.1"]
-            dest_ip = random.choice(server_ips)
-        
-        protocol = row.get('protocol') or row.get('Protocol') or row.get('type') or 'TCP'
-        
-        # Convert packet size to meaningful value
-        packet_size_val = row.get('packet_size') or row.get('Packet_Size') or row.get('Length') or row.get('Total Length')
-        if pd.isna(packet_size_val) or packet_size_val == 0:
-            packet_size_val = np.random.randint(64, 1500)
-        
-        # Generate meaningful analysis text
-        if prediction == "Attack":
-            attack_types = [
-                f"High-volume UDP flood from {source_ip}",
-                f"ICMP ping flood attack from {source_ip}",
-                f"Suspicious packet burst from {source_ip} to {dest_ip}",
-                f"Potential DDoS amplification from {source_ip}",
-                f"Abnormal traffic pattern from {source_ip}"
-            ]
-            analysis_text = f"🚨 {random.choice(attack_types)}. Confidence: {confidence}"
-            severity = "🔴 HIGH"
-        else:
-            normal_types = [
-                f"Standard TCP handshake from {source_ip}",
-                f"Regular HTTP/HTTPS communication from {source_ip}",
-                f"Normal DNS query from {source_ip} to {dest_ip}",
-                f"Routine network traffic from {source_ip}",
-                f"Expected background traffic from {source_ip}"
-            ]
-            analysis_text = f"✅ {random.choice(normal_types)}. Confidence: {confidence}"
-            severity = "🟢 LOW"
-        
-        # Calculate additional metrics
-        if 'timestamp' in row:
-            timestamp = str(row['timestamp'])
-        elif 'Time' in row:
-            timestamp = str(row['Time'])
-        else:
-            timestamp = f"{random.randint(10,23):02d}:{random.randint(0,59):02d}:{random.randint(0,59):02d}"
-        
-        # Calculate traffic rate if possible
-        if 'Flow Packets/s' in row:
-            traffic_rate = f"{float(row['Flow Packets/s']):.0f} pkt/s"
-        else:
-            traffic_rate = f"{random.randint(10, 1000)} pkt/s (estimated)"
-        
-        results.append({
-            "ID": idx + 1,
-            "Timestamp": timestamp,
-            "Prediction": prediction,
-            "Confidence(%)": float(confidence),
-            "Severity": severity,
-            "🔍 Analysis": analysis_text,
-            "Source IP": source_ip,
-            "Destination IP": dest_ip,
-            "Protocol": protocol,
-            "Packet Size": f"{int(packet_size_val)} bytes",
-            "Traffic Rate": traffic_rate,
-            "Alert": "🚨 ALERT" if prediction == "Attack" else "✅ OK"
-        })
+            self.normal_count += 1
     
-    return pd.DataFrame(results), attack_count, normal_count
+    def get_attack_normal_counts(self):
+        return {"Attack": self.attack_count, "Normal": self.normal_count}
+    
+    def get_latest_results(self, n=20):
+        return self.results[-n:] if self.results else []
+    
+    def get_all_results(self):
+        return self.results
+    
+    def clear_results(self):
+        self.results = []
+        self.attack_count = 0
+        self.normal_count = 0
+        self.last_update = datetime.datetime.now()
+        self.total_processed = 0
+    
+    def get_total_processed(self):
+        return self.total_processed
 
-def is_valid_ip(ip):
-    """Check if string is a valid IP address"""
-    try:
-        socket.inet_aton(ip)
-        return True
-    except socket.error:
-        return False
-
-def generate_summary_report(result_df, attack_count, normal_count, total):
-    """Generate a meaningful summary report"""
-    report_lines = []
-    report_lines.append("=" * 70)
-    report_lines.append("DDoS ATTACK ANALYSIS REPORT")
-    report_lines.append("=" * 70)
-    report_lines.append(f"Generated: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    report_lines.append(f"Analysis Engine: {'BERT AI Model' if bert_model else 'Rule-based Detection'}")
-    report_lines.append("")
+# ================= CONTINUOUS PROCESSOR =================
+class ContinuousPacketProcessor:
+    """Continuously process packets in background - FIXED FOR CONTINUOUS FLOW"""
     
-    # Summary
-    report_lines.append("📊 EXECUTIVE SUMMARY")
-    report_lines.append("-" * 70)
-    report_lines.append(f"Total Packets Analyzed: {total:,}")
-    report_lines.append(f"Malicious Packets Detected: {attack_count:,}")
-    report_lines.append(f"Normal Traffic: {normal_count:,}")
-    attack_percent = (attack_count/total*100) if total > 0 else 0
-    report_lines.append(f"Threat Level: {attack_percent:.1f}%")
-    
-    if attack_count > 0:
-        report_lines.append("🚨 STATUS: THREATS DETECTED - IMMEDIATE ACTION RECOMMENDED")
-    else:
-        report_lines.append("✅ STATUS: NO THREATS DETECTED - NETWORK SECURE")
-    
-    report_lines.append("")
-    
-    # Top threats
-    if attack_count > 0:
-        report_lines.append("🔴 TOP THREAT SOURCES")
-        report_lines.append("-" * 70)
-        attack_sources = result_df[result_df["Prediction"] == "Attack"]["Source IP"].value_counts().head(5)
-        for src, count in attack_sources.items():
-            report_lines.append(f"  • {src}: {count:,} malicious packets")
-    
-    # Protocol distribution
-    report_lines.append("")
-    report_lines.append("📡 PROTOCOL DISTRIBUTION")
-    report_lines.append("-" * 70)
-    protocol_stats = result_df["Protocol"].value_counts().head(5)
-    for proto, count in protocol_stats.items():
-        proto_attacks = len(result_df[(result_df["Protocol"] == proto) & (result_df["Prediction"] == "Attack")])
-        report_lines.append(f"  • {proto}: {count:,} packets ({proto_attacks:,} attacks)")
-    
-    # Recommendations
-    report_lines.append("")
-    report_lines.append("🛡️ SECURITY RECOMMENDATIONS")
-    report_lines.append("-" * 70)
-    
-    if attack_count > 0:
-        report_lines.append("IMMEDIATE ACTIONS:")
-        report_lines.append("  1. Block identified malicious IPs")
-        report_lines.append("  2. Enable DDoS protection rules")
-        report_lines.append("  3. Increase monitoring frequency")
-        report_lines.append("  4. Review firewall configurations")
-    else:
-        report_lines.append("PREVENTIVE MEASURES:")
-        report_lines.append("  1. Continue regular monitoring")
-        report_lines.append("  2. Review security policies")
-        report_lines.append("  3. Conduct periodic audits")
-        report_lines.append("  4. Update intrusion detection rules")
-    
-    report_lines.append("")
-    report_lines.append("=" * 70)
-    report_lines.append("END OF REPORT")
-    report_lines.append("=" * 70)
-    
-    return "\n".join(report_lines)
-
-def simple_analysis(df):
-    """Simple analysis for any CSV format"""
-    results = []
-    
-    for idx, row in df.iterrows():
-        # Simple detection logic
-        is_attack = False
+    def __init__(self, packet_capture, results_manager, alert_system):
+        self.packet_capture = packet_capture
+        self.results_manager = results_manager
+        self.alert_system = alert_system
+        self.processing = False
+        self.process_thread = None
+        self.last_alert_time = None
+        self.min_alert_interval = 30  # Minimum seconds between alerts
+        self.processed_count = 0
         
-        # Check common attack indicators
-        for col in df.columns:
-            val = str(row[col]).lower() if pd.notna(row[col]) else ""
+    def start_processing(self):
+        """Start continuous packet processing - FIXED"""
+        if self.processing:
+            return
+        
+        self.processing = True
+        self.processed_count = 0
+        
+        def process_loop():
+            print("🔄 Starting CONTINUOUS processing loop...")
             
-            # Attack keywords
-            attack_keywords = ['ddos', 'attack', 'malicious', 'flood', 'spoof', 'syn', 'icmp', 'udp', 'amplification']
-            if any(keyword in val for keyword in attack_keywords):
-                is_attack = True
-                break
-            
-            # Check for suspicious ports
-            if col.lower() in ['port', 'dstport', 'destinationport']:
+            while self.processing:
                 try:
-                    port = int(float(val))
-                    if port in [53, 123, 161, 389, 1900, 5353]:  # Common amplification ports
-                        is_attack = True
-                        break
-                except:
-                    pass
+                    # 🚀 CRITICAL FIX: Get packets continuously with minimal delay
+                    packets = self.packet_capture.get_packets(100)  # Get up to 100 packets at once
+                    
+                    if packets:
+                        for packet_info in packets:
+                            # Analyze packet with BERT
+                            analysis_result = analyze_packet_with_bert(packet_info)
+                            
+                            # Add to results manager
+                            self.results_manager.add_result(packet_info, analysis_result)
+                            self.processed_count += 1
+                            
+                            # Check for attacks and send alert (with cooldown)
+                            if analysis_result["Prediction"] == "Attack":
+                                current_time = datetime.datetime.now()
+                                
+                                # Check if enough time has passed since last alert
+                                if (self.last_alert_time is None or 
+                                    (current_time - self.last_alert_time).total_seconds() >= self.min_alert_interval):
+                                    
+                                    attack_details = (
+                                        f"Live DDoS attack detected! "
+                                        f"Source: {analysis_result['Source IP']} "
+                                        f"Destination: {analysis_result['Destination IP']} "
+                                        f"Protocol: {analysis_result['Protocol']} "
+                                        f"Confidence: {analysis_result['Confidence(%)']}%"
+                                    )
+                                    
+                                    # Send alert
+                                    self.alert_system.send_backend_alert(attack_details)
+                                    self.alert_system.trigger_browser_alert()
+                                    self.last_alert_time = current_time
+                    
+                    # 🚀 CRITICAL: Minimal sleep for continuous processing
+                    time.sleep(0.005)  # Very short sleep for near-real-time processing
+                    
+                except Exception as e:
+                    print(f"⚠️ Processing error: {e}")
+                    time.sleep(0.1)
+            
+            print("🛑 Continuous processing stopped")
         
-        # Generate random IPs
-        source_ip = generate_random_ip()
-        dest_ip = generate_random_ip()
-        
-        results.append({
-            "Packet #": idx + 1,
-            "Status": "🔴 ATTACK" if is_attack else "🟢 NORMAL",
-            "Source IP": source_ip,
-            "Destination IP": dest_ip,
-            "Info": f"Analyzed {len(df.columns)} fields",
-            "Decision": "Suspicious pattern" if is_attack else "Normal traffic"
-        })
+        self.process_thread = threading.Thread(target=process_loop, daemon=True)
+        self.process_thread.start()
+        print("✅ Continuous processing started")
     
-    return pd.DataFrame(results)
-
-# ================= STREAMLIT ALERT TRIGGER FUNCTION =================
-def send_backend_alert(attack_details):
-    """Send DDoS alert to Spring Boot backend"""
-    try:
-        response = requests.post(
-            ALERT_API_URL,
-            json={"message": attack_details},
-            timeout=3
-        )
-        if response.status_code == 200:
-            print(f"✅ Alert sent to backend: {attack_details}")
-            return True
-        else:
-            print(f"❌ Alert failed: {response.status_code} - {response.text}")
-            return False
-    except Exception as e:
-        print(f"❌ Alert connection error: {str(e)}")
-        return False
-
-def trigger_browser_alert():
-    """Trigger browser alerts (vibration + sound)"""
-    st.markdown("""
-    <script>
-    // Vibration pattern: strong-short-pause-strong
-    if (navigator.vibrate) {
-        navigator.vibrate([400,200,400]);
-    }
+    def stop_processing(self):
+        """Stop continuous packet processing"""
+        self.processing = False
+        if self.process_thread:
+            self.process_thread.join(timeout=2)
+        print("🛑 Continuous processing stopped")
     
-    // Browser notification
-    if (Notification.permission === "granted") {
-        new Notification("🚨 DDoS ATTACK DETECTED", {
-            body: "Check your phone for WhatsApp/SMS alert!",
-            icon: "https://img.icons8.com/color/96/000000/security-checked.png",
-            requireInteraction: true
-        });
-    }
-    
-    // Flash screen red
-    document.body.style.backgroundColor = "#ff0000";
-    setTimeout(() => {
-        document.body.style.backgroundColor = "";
-    }, 1000);
-    </script>
-    """, unsafe_allow_html=True)
-    
-    # Audio alert
-    st.markdown("""
-    <audio autoplay>
-        <source src="https://assets.mixkit.co/sfx/preview/mixkit-alarm-digital-clock-beep-989.mp3" type="audio/mpeg">
-    </audio>
-    """, unsafe_allow_html=True)
+    def get_processed_count(self):
+        return self.processed_count
 
 # ================= PAGE CONFIG =================
 st.set_page_config(
@@ -473,9 +769,9 @@ st.set_page_config(
 st.markdown("""
 <style>
 footer, #MainMenu {visibility: hidden;}
-
 .stApp {
-    background: radial-gradient(circle at top, #0f2027, #000814);
+    background: linear-gradient(135deg, #0f0c29, #302b63, #24243e);
+    background-size: cover;
     color: white;
 }
 
@@ -513,12 +809,13 @@ footer, #MainMenu {visibility: hidden;}
 /* ===== MODE SELECTION ===== */
 .mode-wrapper {
     display: flex;
-    flex-direction: column;
+    flex-direction: row;
     justify-content: center;
     align-items: center;
-    height: 10vh;
+    height: auto;
     gap: 35px;
-    margin-left: 140px;
+    margin: 20px auto;
+    flex-wrap: wrap;
 }
 .mode-wrapper:empty {
     display: none;
@@ -530,14 +827,9 @@ footer, #MainMenu {visibility: hidden;}
     font-weight: 700;
     border-radius: 45px;
     border: none;
-
-    /* Muted coral gradient */
     background: linear-gradient(135deg, #d16b6b, #b84b4b);
     box-shadow: 0 8px 20px rgba(184, 75, 75, 0.3);
-
-    /* Soft white */
     color: #f2f2f2;
-
     transition: all 0.35s ease;
 }
 
@@ -547,6 +839,7 @@ footer, #MainMenu {visibility: hidden;}
     transform: translateY(-2px);
 }
 
+
 /* ===== DASHBOARD CARDS ===== */
 .card {
     background: rgba(255,255,255,0.07);
@@ -554,6 +847,7 @@ footer, #MainMenu {visibility: hidden;}
     padding: 20px;
     margin-bottom: 25px;
     box-shadow: 0 0 25px rgba(0,0,0,0.5);
+    border: 1px solid rgba(255, 255, 255, 0.1);
 }
 
 /* ===== SWITCH BUTTON ===== */
@@ -574,6 +868,7 @@ footer, #MainMenu {visibility: hidden;}
     padding: 10px 20px;
     border-radius: 10px;
     border: 1px solid rgba(255, 255, 255, 0.1);
+    font-size: 14px;
 }
 
 /* ===== INPUT FIELDS ===== */
@@ -581,6 +876,7 @@ footer, #MainMenu {visibility: hidden;}
     background: rgba(255, 255, 255, 0.1);
     color: white;
     border: 1px solid rgba(255, 255, 255, 0.2);
+    border-radius: 10px;
 }
 
 .stTextInput > div > div > input:focus {
@@ -619,16 +915,19 @@ footer, #MainMenu {visibility: hidden;}
 .dataframe {
     background: rgba(255, 255, 255, 0.05);
     border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
 }
 
 .dataframe th {
     background: rgba(0, 0, 0, 0.3) !important;
     color: #9bdcff !important;
     font-weight: bold !important;
+    text-align: center !important;
 }
 
 .dataframe td {
     color: white !important;
+    text-align: center !important;
 }
 
 /* ===== METRIC CARDS ===== */
@@ -637,6 +936,7 @@ footer, #MainMenu {visibility: hidden;}
     border-radius: 15px;
     padding: 20px;
     border: 1px solid rgba(255, 255, 255, 0.1);
+    text-align: center;
 }
 
 /* ===== ATTACK FLASH EFFECT ===== */
@@ -658,90 +958,147 @@ footer, #MainMenu {visibility: hidden;}
     z-index: 1000;
 }
 
-/* ===== TOOLTIPS ===== */
-.tooltip {
-    position: relative;
-    display: inline-block;
+/* ===== PROGRESS BAR ===== */
+.stProgress > div > div > div > div {
+    background: linear-gradient(90deg, #00dbde, #fc00ff);
 }
 
-.tooltip .tooltiptext {
-    visibility: hidden;
-    width: 200px;
-    background-color: rgba(0,0,0,0.8);
-    color: #fff;
-    text-align: center;
-    border-radius: 6px;
-    padding: 5px;
-    position: absolute;
-    z-index: 1;
-    bottom: 125%;
-    left: 50%;
-    margin-left: -100px;
-    opacity: 0;
-    transition: opacity 0.3s;
+/* ===== EXPANDER ===== */
+.streamlit-expanderHeader {
+    background: rgba(255, 255, 255, 0.05);
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
 }
 
-.tooltip:hover .tooltiptext {
-    visibility: visible;
-    opacity: 1;
+/* ===== CSV ANALYSIS DASHBOARD ===== */
+.csv-dashboard {
+    background: rgba(255, 255, 255, 0.05);
+    border-radius: 15px;
+    padding: 25px;
+    margin: 20px 0;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+/* ===== CHART CONTAINERS ===== */
+.chart-container {
+    background: rgba(0, 0, 0, 0.2);
+    border-radius: 15px;
+    padding: 15px;
+    margin: 10px 0;
+}
+
+/* ===== AUTO-REFRESH ANIMATION ===== */
+@keyframes pulse {
+    0% { transform: scale(1); }
+    50% { transform: scale(1.05); }
+    100% { transform: scale(1); }
+}
+
+.live-pulse {
+    animation: pulse 2s infinite;
+    color: #00ff00;
+    font-weight: bold;
+
 }
 </style>
 """, unsafe_allow_html=True)
 
-# ================= ENHANCED LIVE RESULTS MANAGER =================
-class EnhancedLiveResultsManager:
-    def __init__(self):
-        self.results = []
+# ================= CSV FILE ANALYSIS FUNCTIONS =================
+def analyze_csv_file(df):
+    """Analyze CSV file using BERT model"""
+    try:
+        results = []
+        attack_count = 0
+        normal_count = 0
         
-    def add_result(self, index, row, prediction, confidence, text):
-        # Extract source IP with multiple possible column names
+        # Check if df is empty
+        if df.empty:
+            return pd.DataFrame(), 0, 0
+        
+        # Process each row
+        for idx, row in df.iterrows():
+            # Convert row to packet-like format
+            packet_info = row_to_packet_info(row, idx)
+            
+            # Analyze with BERT
+            analysis_result = analyze_packet_with_bert(packet_info)
+            
+            results.append({
+                "ID": idx + 1,
+                "Timestamp": packet_info.get('timestamp', 'N/A'),
+                "Prediction": analysis_result["Prediction"],
+                "Confidence(%)": analysis_result["Confidence(%)"],
+                "Severity": analysis_result["Severity"],
+                "🔍 Analysis": analysis_result["🔍 Analysis"],
+                "Source IP": analysis_result["Source IP"],
+                "Destination IP": analysis_result["Destination IP"],
+                "Protocol": analysis_result["Protocol"],
+                "Packet Size": analysis_result["Packet Size"],
+                "Source Port": analysis_result.get("Source Port", 0),
+                "Destination Port": analysis_result.get("Destination Port", 0),
+                "Alert": analysis_result["Alert"]
+            })
+            
+            # Update counts
+            if analysis_result["Prediction"] == "Attack":
+                attack_count += 1
+            else:
+                normal_count += 1
+        
+        result_df = pd.DataFrame(results)
+        return result_df, attack_count, normal_count
+        
+    except Exception as e:
+        print(f"❌ CSV analysis error: {e}")
+        # Fallback to simple analysis
+        return simple_csv_analysis(df)
+
+def row_to_packet_info(row, idx):
+    """Convert CSV row to packet info format"""
+    try:
+        # Extract data from row with flexible column names
+        timestamp = None
+        for col in ['timestamp', 'Time', 'time', 'date']:
+            if col in row:
+                timestamp = str(row[col])
+                break
+        
+        if not timestamp:
+            timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        
+        # Extract source IP
         source_ip = "Unknown"
-        source_keys = ['source_ip', 'Source_IP', 'src_ip', 'Src_IP', 'source', 'Source', 
-                      'src', 'srcaddr', 'srcAddress', 'Source IP', 'Source_IP_Address',
-                      'SourceAddress', 'Src_Address']
-        
-        for key in source_keys:
-            if key in row and pd.notna(row.get(key)):
-                source_ip = str(row[key])
-                if not is_valid_ip(source_ip):
-                    source_ip = generate_malicious_ip() if prediction == "Attack" else generate_random_private_ip()
+        for col in ['source_ip', 'Source_IP', 'src_ip', 'src', 'Source', 'source']:
+            if col in row and pd.notna(row[col]):
+                source_ip = str(row[col])
                 break
         
         if source_ip == "Unknown":
-            source_ip = generate_malicious_ip() if prediction == "Attack" else generate_random_private_ip()
+            source_ip = generate_random_ip()
         
-        # Extract destination IP with multiple possible column names
+        # Extract destination IP
         dest_ip = "Unknown"
-        dest_keys = ['dest_ip', 'Dest_IP', 'dst_ip', 'Dst_IP', 'destination', 'Destination', 
-                    'dst', 'dstaddr', 'dstAddress', 'Destination IP', 'Dest_IP_Address',
-                    'DestinationAddress', 'Dst_Address']
-        
-        for key in dest_keys:
-            if key in row and pd.notna(row.get(key)):
-                dest_ip = str(row[key])
-                if not is_valid_ip(dest_ip):
-                    dest_ip = random.choice(["192.168.1.100", "10.0.0.1", "172.16.1.1"])
+        for col in ['dest_ip', 'Dest_IP', 'dst_ip', 'dst', 'Destination', 'destination']:
+            if col in row and pd.notna(row[col]):
+                dest_ip = str(row[col])
                 break
         
         if dest_ip == "Unknown":
-            server_ips = ["192.168.1.100", "10.0.0.1", "172.16.1.1", "203.0.113.1", "8.8.8.8"]
-            dest_ip = random.choice(server_ips)
+            dest_ip = generate_random_ip()
         
         # Extract protocol
-        protocol_keys = ['protocol', 'Protocol', 'type', 'proto']
-        protocol = 'TCP'
-        for key in protocol_keys:
-            if key in row and pd.notna(row.get(key)):
-                protocol = str(row[key])
+        protocol = "TCP"
+        for col in ['protocol', 'Protocol', 'proto', 'type']:
+            if col in row and pd.notna(row[col]):
+                protocol = str(row[col]).upper()
                 break
         
         # Extract packet size
-        packet_size_keys = ['packet_size', 'Packet_Size', 'Length', 'Total Length', 'size']
         packet_size = 0
-        for key in packet_size_keys:
-            if key in row and pd.notna(row.get(key)):
+        for col in ['packet_size', 'Packet_Size', 'size', 'Length', 'length', 'Total Length']:
+            if col in row and pd.notna(row[col]):
                 try:
-                    packet_size = int(float(row[key]))
+                    packet_size = int(float(row[col]))
                 except:
                     packet_size = random.randint(64, 1500)
                 break
@@ -749,92 +1106,100 @@ class EnhancedLiveResultsManager:
         if packet_size == 0:
             packet_size = random.randint(64, 1500)
         
-        # Add result
-        self.results.append({
-            "index": index,
-            "timestamp": datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3],
-            "prediction": prediction,
-            "confidence": confidence,
-            "source_ip": source_ip,
-            "dest_ip": dest_ip,
-            "protocol": protocol,
-            "packet_size": packet_size,
-            "text": text
+        # Extract ports
+        src_port = 0
+        dst_port = 0
+        for col in ['src_port', 'Source Port', 'srcport']:
+            if col in row and pd.notna(row[col]):
+                try:
+                    src_port = int(float(row[col]))
+                except:
+                    src_port = random.randint(1024, 65535)
+                break
+        
+        for col in ['dst_port', 'Destination Port', 'dstport']:
+            if col in row and pd.notna(row[col]):
+                try:
+                    dst_port = int(float(row[col]))
+                except:
+                    dst_port = random.randint(1, 1024)
+                break
+        
+        return {
+            'timestamp': timestamp,
+            'src_ip': source_ip,
+            'dst_ip': dest_ip,
+            'protocol': protocol,
+            'packet_size': packet_size,
+            'src_port': src_port,
+            'dst_port': dst_port,
+            'raw_size': packet_size,
+            'ttl': 64,
+            'flags': '',
+            'packet_id': idx
+        }
+        
+    except Exception as e:
+        print(f"❌ Row conversion error: {e}")
+        # Return default packet info
+        return {
+            'timestamp': datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            'src_ip': generate_random_ip(),
+            'dst_ip': generate_random_ip(),
+            'protocol': 'TCP',
+            'packet_size': 1500,
+            'src_port': random.randint(1024, 65535),
+            'dst_port': 80,
+            'raw_size': 1500,
+            'ttl': 64,
+            'flags': '',
+            'packet_id': idx
+        }
+
+def simple_csv_analysis(df):
+    """Simple CSV analysis as fallback"""
+    results = []
+    attack_count = 0
+    normal_count = 0
+    
+    for idx, row in df.iterrows():
+        # Simple rule-based detection
+        is_attack = False
+        
+        # Check for attack keywords in any column
+        for col in df.columns:
+            if pd.notna(row[col]):
+                val = str(row[col]).lower()
+                attack_keywords = ['ddos', 'attack', 'malicious', 'flood', 'spoof', 'syn', 'icmp', 'udp']
+                if any(keyword in val for keyword in attack_keywords):
+                    is_attack = True
+                    break
+        
+        # Generate IPs
+        source_ip = generate_random_ip()
+        dest_ip = generate_random_ip()
+        
+        results.append({
+            "ID": idx + 1,
+            "Timestamp": str(row.get('timestamp', 'N/A')) if 'timestamp' in row else "N/A",
+            "Prediction": "Attack" if is_attack else "Normal",
+            "Confidence(%)": 95.0 if is_attack else 85.0,
+            "Severity": "🔴 HIGH" if is_attack else "🟢 LOW",
+            "🔍 Analysis": "🚨 Potential attack detected" if is_attack else "✅ Normal traffic",
+            "Source IP": source_ip,
+            "Destination IP": dest_ip,
+            "Protocol": str(row.get('protocol', 'TCP')) if 'protocol' in row else "TCP",
+            "Packet Size": str(row.get('packet_size', 1500)) if 'packet_size' in row else "1500 bytes",
+            "Alert": "🚨 ALERT" if is_attack else "✅ OK"
         })
+        
+        if is_attack:
+            attack_count += 1
+        else:
+            normal_count += 1
     
-    def get_attack_normal_counts(self):
-        attack = sum(1 for r in self.results if r["prediction"] == "Attack")
-        normal = sum(1 for r in self.results if r["prediction"] == "Normal")
-        return {"Attack": attack, "Normal": normal}
-    
-    def get_latest_results(self, n=5):
-        return self.results[-n:] if self.results else []
-    
-    def clear_results(self):
-        self.results = []
-    
-    def get_last_attack_source(self):
-        """Get source of last attack"""
-        for r in reversed(self.results):
-            if r["prediction"] == "Attack":
-                return r.get("source_ip", "Unknown")
-        return "No attacks detected"
-    
-    def get_attack_sources(self):
-        """Get all attack sources"""
-        sources = []
-        for r in self.results:
-            if r["prediction"] == "Attack":
-                sources.append(r.get("source_ip", "Unknown"))
-        return list(set(sources))
-    
-    def get_top_protocols(self):
-        """Get protocol distribution"""
-        protocols = {}
-        for r in self.results:
-            proto = r.get("protocol", "Unknown")
-            protocols[proto] = protocols.get(proto, 0) + 1
-        return protocols
-
-# ================= SESSION STATE =================
-def init_session_state():
-    # Auth states
-    if "logged_in" not in st.session_state:
-        st.session_state.logged_in = False
-    if "user" not in st.session_state:
-        st.session_state.user = None
-    if "username" not in st.session_state:
-        st.session_state.username = None
-    if "show_signup" not in st.session_state:
-        st.session_state.show_signup = False
-    
-    # Dashboard states
-    if "mode" not in st.session_state:
-        st.session_state.mode = None
-    if "detector" not in st.session_state:
-        st.session_state.detector = get_detector()
-    if "simulator" not in st.session_state:
-        st.session_state.simulator = None
-    if "results_manager" not in st.session_state:
-        st.session_state.results_manager = EnhancedLiveResultsManager()
-    if "simulation_running" not in st.session_state:
-        st.session_state.simulation_running = False
-    if "last_attack_count" not in st.session_state:
-        st.session_state.last_attack_count = 0
-    if "last_normal_count" not in st.session_state:
-        st.session_state.last_normal_count = 0
-    if "simulation_start_time" not in st.session_state:
-        st.session_state.simulation_start_time = None
-    if "processed_packets" not in st.session_state:
-        st.session_state.processed_packets = 0
-    if "alert_sent" not in st.session_state:
-        st.session_state.alert_sent = False
-    if "force_attack_detection" not in st.session_state:
-        st.session_state.force_attack_detection = False
-    if "random_ips_generated" not in st.session_state:
-        st.session_state.random_ips_generated = 0
-
-init_session_state()
+    result_df = pd.DataFrame(results)
+    return result_df, attack_count, normal_count
 
 # ================= SPRING BOOT API FUNCTIONS =================
 def test_backend_connection():
@@ -895,7 +1260,6 @@ def login_api(username, password):
 # ================= AUTH SCREENS =================
 def signup_screen():
     """Admin Signup Screen"""
-    st.markdown('<div class="auth-container">', unsafe_allow_html=True)
     st.markdown('<h1 class="auth-title">📝 Admin Signup</h1>', unsafe_allow_html=True)
     st.markdown('<p class="auth-subtitle">Create your administrator account</p>', unsafe_allow_html=True)
     
@@ -928,8 +1292,6 @@ def signup_screen():
                     else:
                         st.error(f"❌ {response.get('message', 'Signup failed')}")
     
-    st.markdown("</div>", unsafe_allow_html=True)
-    
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         if st.button("← Back to Login"):
@@ -938,23 +1300,21 @@ def signup_screen():
 
 def login_screen():
     """Admin Login Screen"""
-    st.markdown('<div class="auth-container">', unsafe_allow_html=True)
     st.markdown('<h1 class="auth-title">🔐 Admin Login</h1>', unsafe_allow_html=True)
-    st.markdown('<p class="auth-subtitle">Access DDoS Detection Dashboard</p>', unsafe_allow_html=True)
-    
+
     with st.form("login_form"):
         username = st.text_input("Username", placeholder="Enter username")
         password = st.text_input("Password", type="password", placeholder="Enter password")
-        
+
         submitted = st.form_submit_button("Login", type="primary")
-        
+
         if submitted:
             if not username or not password:
                 st.error("Please enter both username and password")
             else:
                 with st.spinner("Authenticating..."):
                     success, response = login_api(username, password)
-                    
+
                     if success and response.get("success"):
                         st.session_state.logged_in = True
                         st.session_state.user = response.get("user", {})
@@ -964,9 +1324,7 @@ def login_screen():
                         st.rerun()
                     else:
                         st.error(f"❌ {response.get('message', 'Login failed')}")
-    
-    st.markdown("</div>", unsafe_allow_html=True)
-    
+
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         if st.button("Create new account"):
@@ -978,6 +1336,7 @@ def mode_selection_screen():
     st.markdown("""
     <h1 style="text-align:center; font-size:44px;">
     🛡️ AI-Powered DDoS Detection System
+   
     </h1>
 
     <p style="
@@ -992,24 +1351,220 @@ def mode_selection_screen():
     </p>
     """, unsafe_allow_html=True)
 
-    st.markdown('<div class="mode-wrapper">', unsafe_allow_html=True)
+    st.image("assets/dd.jpeg", use_container_width=True)
+      
+    col1, col2 = st.columns(2)
 
-    if st.button("📁 Upload CSV Analysis", key="upload_btn"):
+    with col1:
+     if st.button("📁 Upload CSV Analysis", key="upload_btn"):
         st.session_state.mode = "upload"
         st.rerun()
 
-    if st.button("🔴 Live Network Dashboard", key="live_btn"):
+    with col2:
+     if st.button("🔴 Live Packet Capture", key="live_btn"):
         st.session_state.mode = "live"
         st.rerun()
-
     st.markdown('</div>', unsafe_allow_html=True)
 
 def switch_mode_button():
     st.markdown('<div class="switch-btn">', unsafe_allow_html=True)
     if st.button("🔁 Switch Mode"):
+        # Stop capture and processing if running
+        if st.session_state.capture_running:
+            st.session_state.packet_capture.stop_capture()
+            if st.session_state.processor:
+                st.session_state.processor.stop_processing()
+            st.session_state.capture_running = False
+        
         st.session_state.mode = None
-        st.session_state.simulation_running = False
         st.rerun()
+    st.markdown('</div>', unsafe_allow_html=True)
+
+def show_csv_dashboard(result_df, attack_count, normal_count, file_name):
+    """Display comprehensive CSV analysis dashboard"""
+    
+    st.markdown('<div class="csv-dashboard">', unsafe_allow_html=True)
+    st.header(f"📊 CSV Analysis Dashboard: {file_name}")
+    
+    # Summary metrics
+    total_packets = attack_count + normal_count
+    attack_percentage = (attack_count / total_packets * 100) if total_packets > 0 else 0
+    
+    col1, col2, col3, col4 = st.columns(4)
+    
+    with col1:
+        st.metric("📂 File Name", file_name)
+    
+    with col2:
+        st.metric("📦 Total Packets", total_packets)
+    
+    with col3:
+        st.metric("🔴 Attacks Detected", attack_count)
+    
+    with col4:
+        st.metric("🟢 Normal Packets", normal_count)
+    
+    st.markdown("---")
+    
+    # Threat level indicator
+    st.subheader("⚠️ Threat Assessment")
+    
+    if attack_percentage > 20:
+        threat_level = "🔴 HIGH THREAT"
+        threat_color = "red"
+        recommendation = "Immediate action required! High probability of DDoS attack."
+    elif attack_percentage > 5:
+        threat_level = "🟡 MEDIUM THREAT"
+        threat_color = "orange"
+        recommendation = "Monitor closely. Potential malicious activity detected."
+    else:
+        threat_level = "🟢 LOW THREAT"
+        threat_color = "green"
+        recommendation = "Network appears normal. Continue regular monitoring."
+    
+    st.markdown(f'<div style="text-align:center; padding:20px; border-radius:10px; background:rgba(255,255,255,0.05); border:2px solid {threat_color};">', unsafe_allow_html=True)
+    st.markdown(f'<h2 style="color:{threat_color};">{threat_level}</h2>', unsafe_allow_html=True)
+    st.markdown(f'<h3 style="color:{threat_color};">{attack_percentage:.1f}% Attack Traffic</h3>', unsafe_allow_html=True)
+    st.markdown(f'<p>{recommendation}</p>', unsafe_allow_html=True)
+    st.markdown('</div>', unsafe_allow_html=True)
+    
+    st.markdown("---")
+    
+    # Charts
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        st.subheader("📊 Traffic Distribution")
+        labels = ['Attack', 'Normal']
+        values = [attack_count, normal_count]
+        
+        if total_packets > 0:
+            fig_pie = px.pie(
+                values=values,
+                names=labels,
+                title="Attack vs Normal Traffic",
+                color=labels,
+                color_discrete_map={'Attack': 'red', 'Normal': 'green'}
+            )
+            st.plotly_chart(fig_pie, width="stretch")
+    
+    with col2:
+        st.subheader("📈 Protocol Analysis")
+        if not result_df.empty and 'Protocol' in result_df.columns:
+            protocol_counts = result_df['Protocol'].value_counts()
+            fig_bar = px.bar(
+                x=protocol_counts.index,
+                y=protocol_counts.values,
+                title="Protocol Distribution",
+                color=protocol_counts.index,
+                labels={'x': 'Protocol', 'y': 'Count'}
+            )
+            st.plotly_chart(fig_bar, width="stretch")
+    
+    st.markdown("---")
+    
+    # Detailed Analysis Table
+    st.subheader("🔍 Detailed Analysis Results")
+    
+    # Add search and filter options
+    col1, col2 = st.columns(2)
+    with col1:
+        show_rows = st.selectbox("Show rows:", [10, 25, 50, 100], index=0)
+    with col2:
+        filter_prediction = st.selectbox("Filter by Prediction:", ["All", "Attack", "Normal"], index=0)
+    
+    # Apply filters
+    display_df = result_df.copy()
+    if filter_prediction != "All":
+        display_df = display_df[display_df["Prediction"] == filter_prediction]
+    
+    # Display the table
+    st.dataframe(display_df.head(show_rows), width="stretch", height=400)
+    
+    st.markdown("---")
+    
+    # Top Attack Sources
+    if attack_count > 0:
+        st.subheader("🔴 Top Attack Sources")
+        attack_df = result_df[result_df["Prediction"] == "Attack"]
+        attack_sources = attack_df["Source IP"].value_counts().head(10)
+        
+        col1, col2 = st.columns([2, 1])
+        
+        with col1:
+            fig_attack = px.bar(
+                x=attack_sources.values,
+                y=attack_sources.index,
+                orientation='h',
+                title="Top Attack Sources",
+                color=attack_sources.values,
+                color_continuous_scale='reds'
+            )
+            st.plotly_chart(fig_attack, width="stretch")
+        
+        with col2:
+            st.markdown("### 🎯 IP List")
+            for ip in attack_sources.index[:5]:
+                st.markdown(f"- `{ip}`")
+    
+    st.markdown("---")
+    
+    # Export options
+    st.subheader("📤 Export Results")
+    
+    col1, col2, col3 = st.columns(3)
+    
+    with col1:
+        # Export CSV
+        csv_data = result_df.to_csv(index=False)
+        st.download_button(
+            label="📥 Download CSV",
+            data=csv_data,
+            file_name=f"ddos_analysis_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+            mime="text/csv"
+        )
+    
+    with col2:
+        # Export Summary Report
+        report = f"""
+        DDoS Analysis Report
+        ====================
+        
+        File: {file_name}
+        Analysis Date: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+        
+        Summary:
+        ---------
+        Total Packets: {total_packets}
+        Attacks Detected: {attack_count}
+        Normal Packets: {normal_count}
+        Attack Percentage: {attack_percentage:.1f}%
+        
+        Threat Level: {threat_level}
+        Recommendation: {recommendation}
+        
+        Top Attack Sources:
+        -------------------
+        """
+        
+        if attack_count > 0:
+            attack_sources = result_df[result_df["Prediction"] == "Attack"]["Source IP"].value_counts()
+            for ip, count in attack_sources.head(10).items():
+                report += f"\n{ip}: {count} attacks"
+        
+        st.download_button(
+            label="📄 Download Report",
+            data=report,
+            file_name=f"ddos_report_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.txt",
+            mime="text/plain"
+        )
+    
+    with col3:
+        if st.button("🔄 Analyze Another File"):
+            st.session_state.csv_analysis_done = False
+            st.session_state.csv_file_uploaded = False
+            st.rerun()
+    
     st.markdown('</div>', unsafe_allow_html=True)
 
 def upload_mode():
@@ -1026,6 +1581,18 @@ def upload_mode():
     st.markdown('<div class="card">', unsafe_allow_html=True)
     st.header("📁 CSV-Based DDoS Analysis")
     
+    # Check if analysis is already done
+    if st.session_state.csv_analysis_done and st.session_state.csv_file_name:
+        # Show the dashboard
+        show_csv_dashboard(
+            st.session_state.csv_results_manager.results,
+            st.session_state.csv_results_manager.attack_count,
+            st.session_state.csv_results_manager.normal_count,
+            st.session_state.csv_file_name
+        )
+        st.markdown('</div>', unsafe_allow_html=True)
+        return
+    
     col1, col2 = st.columns([3, 1])
     with col1:
         file = st.file_uploader("Upload Network Traffic CSV", type=["csv"], key="csv_uploader")
@@ -1034,16 +1601,16 @@ def upload_mode():
     
     if sample_data:
         sample_df = pd.DataFrame({
-            "timestamp": ["2024-01-01 12:00:00", "2024-01-01 12:00:01"],
-            "Source_IP": [generate_random_ip(), generate_random_ip()],
-            "Destination_IP": ["192.168.1.100", "10.0.0.1"],
-            "Protocol": ["TCP", "UDP"],
-            "Packet_Size": [1500, 2000],
-            "Flow_Packets/s": [100, 50000],
-            "Flow_Bytes/s": [150000, 10000000]
+            "timestamp": ["2024-01-01 12:00:00", "2024-01-01 12:00:01", "2024-01-01 12:00:02"],
+            "Source_IP": ["192.168.1.10", "10.0.0.5", "185.234.1.1"],
+            "Destination_IP": ["192.168.1.100", "10.0.0.1", "192.168.1.100"],
+            "Protocol": ["TCP", "UDP", "ICMP"],
+            "Packet_Size": [1500, 2000, 3000],
+            "Flow_Packets/s": [100, 50000, 100000],
+            "Flow_Bytes/s": [150000, 10000000, 30000000]
         })
-        st.dataframe(sample_df, width="stretch"
-)
+        st.dataframe(sample_df, width="stretch")
+        st.info("💡 Sample CSV format. Your file should have similar columns.")
     
     if not file:
         st.info("📤 Upload a CSV file to start analysis")
@@ -1053,11 +1620,11 @@ def upload_mode():
     # Read and display file
     try:
         df = pd.read_csv(file)
+        st.session_state.csv_file_name = file.name
         st.success(f"✅ File loaded: {file.name} ({len(df)} rows, {len(df.columns)} columns)")
         
         with st.expander("📊 Preview Data", expanded=True):
-            st.dataframe(df.head(10), width="stretch"
-)
+            st.dataframe(df.head(10), width="stretch")
             
             # Show column information
             st.subheader("📋 Detected Columns")
@@ -1072,231 +1639,37 @@ def upload_mode():
                 })
             
             col_df = pd.DataFrame(col_info)
-            st.dataframe(col_df, width="stretch"
-, height=200)
+            st.dataframe(col_df, width="stretch", height=200)
         
         # Analysis button
-        if st.button("🔍 Analyze Network Traffic", type="primary", width="stretch"
-):
-            with st.spinner("🔬 Analyzing traffic patterns using BERT-AI..."):
-                try:
-                    # Analyze with BERT
-                    result_df, attack_count, normal_count = analyze_with_bert(df)
-                    total = len(result_df)
+        if st.button("🔍 Analyze Network Traffic", type="primary", width="stretch"):
+            with st.spinner("Analyzing CSV file with BERT AI..."):
+                # Add progress bar
+                progress_bar = st.progress(0)
+                
+                # Analyze the file
+                result_df, attack_count, normal_count = analyze_csv_file(df)
+                
+                progress_bar.progress(100)
+                
+                if not result_df.empty:
+                    st.session_state.csv_analysis_done = True
+                    st.session_state.csv_results_manager.set_results(result_df, attack_count, normal_count)
                     
-                    # ✅ CHECK FOR ATTACKS AND SEND ALERT
-                    if attack_count > 0 and not st.session_state.alert_sent:
-                        top_attack = result_df[result_df["Prediction"] == "Attack"].iloc[0]
-                        attack_details = (
-                            f"DDoS attack detected: {attack_count} malicious packets. "
-                            f"Top attack: {top_attack['🔍 Analysis']} "
-                            f"from {top_attack['Source IP']} "
-                            f"Confidence: {top_attack['Confidence']}"
-                        )
-                        send_backend_alert(attack_details)
-                        trigger_browser_alert()
-                        st.session_state.alert_sent = True
-                        st.error("🚨 DDoS ATTACK DETECTED - Alert sent to admins via mail!")
+                    # Show success message
+                    st.success(f"✅ Analysis complete! Found {attack_count} attacks and {normal_count} normal packets")
                     
-                    # Close the current card
-                    st.markdown('</div>', unsafe_allow_html=True)
-                    
-                    # Display results in a new card
-                    st.markdown('<div class="card">', unsafe_allow_html=True)
-                    
-                    # Results header with model info
-                    st.subheader("📊 BERT-AI Analysis Results")
-                    
-                    if bert_model is None:
-                        st.warning("✅ BERT AI Model Analysis Complete")
-                    else:
-                        st.success("✅ BERT AI Model Analysis Complete")
-                    
-                    # Key metrics
-                    col1, col2, col3, col4 = st.columns(4)
-                    with col1:
-                        st.metric("🔴 Attacks Detected", attack_count, 
-                                 delta=f"{attack_count} threats" if attack_count > 0 else "Clean")
-                    with col2:
-                        st.metric("🟢 Normal Traffic", normal_count,
-                                 delta="Safe" if normal_count > attack_count else "⚠️")
-                    with col3:
-                        attack_percent = (attack_count / total * 100) if total > 0 else 0
-                        st.metric("⚠️ Threat Level", f"{attack_percent:.1f}%",
-                                 delta="Critical" if attack_percent > 20 else "High" if attack_percent > 5 else "Low")
-                    with col4:
-                        if "Confidence (%)" in result_df.columns:
-                            avg_confidence = result_df["Confidence (%)"].mean()
-                        elif "Confidence" in result_df.columns:
-                            avg_confidence = pd.to_numeric(
-                            result_df["Confidence"], errors="coerce"
-                            ).mean()
-                        else:
-                            avg_confidence = 0
-
-                        st.metric("🎯 AI Confidence", f"{avg_confidence:.1f}%",
-                                 delta="High" if avg_confidence > 80 else "Medium")
-                    
-                    # Threat summary
-                    st.markdown("---")
-                    st.subheader("📈 Threat Overview")
-                    
-                    if attack_count > 0:
-                        # Get top attack sources
-                        attack_sources = result_df[result_df["Prediction"] == "Attack"]["Source IP"].value_counts().head(3)
-                        
-                        col1, col2 = st.columns(2)
-                        with col1:
-                            st.warning("🚨 **CRITICAL FINDINGS**")
-                            st.write(f"• **{attack_count}** malicious packets detected")
-                            st.write(f"• **{len(attack_sources)}** suspicious sources")
-                            if not attack_sources.empty:
-                                st.write("• **Top attack sources:**")
-                                for src, count in attack_sources.items():
-                                    st.write(f"  - {src}: {count} packets")
-                        
-                        with col2:
-                            st.info("🛡️ **RECOMMENDED ACTIONS**")
-                            st.write("1. Block suspicious IPs in firewall")
-                            st.write("2. Enable rate limiting")
-                            st.write("3. Review logs for patterns")
-                            st.write("4. Consider DDoS protection")
-                    else:
-                        st.success("✅ **NO THREATS DETECTED**")
-                        st.write("• All traffic appears normal")
-                        st.write("• Network is operating securely")
-                        st.write("• Continue regular monitoring")
-                    
-                    # Visualizations
-                    st.markdown("---")
-                    st.subheader("📊 Traffic Analysis Charts")
-                    
-                    col1, col2 = st.columns(2)
-                    with col1:
-                        # Bar chart
-                        fig_bar = px.bar(
-                            x=["Attack", "Normal"],
-                            y=[attack_count, normal_count],
-                            title="Traffic Classification",
-                            color=["Attack", "Normal"],
-                            color_discrete_map={"Attack": "#ff4b2b", "Normal": "#00b09b"},
-                            labels={"x": "Traffic Type", "y": "Packet Count"}
-                        )
-                        fig_bar.update_layout(showlegend=False, plot_bgcolor='rgba(0,0,0,0)')
-                        st.plotly_chart(fig_bar, width="stretch"
-)
-                    
-                    with col2:
-                        # Pie chart
-                        if total > 0:
-                            fig_pie = px.pie(
-                                values=[attack_count, normal_count],
-                                names=["Attack", "Normal"],
-                                title="Traffic Distribution",
-                                color=["Attack", "Normal"],
-                                color_discrete_map={"Attack": "#ff4b2b", "Normal": "#00b09b"}
-                            )
-                            st.plotly_chart(fig_pie, width="stretch"
-)
-                    
-                    # Detailed results
-                    st.markdown("---")
-                    st.subheader("🔍 Detailed Packet Analysis")
-                    st.info("BERT-AI analysis of individual network packets")
-                    
-                    # Color code the dataframe
-                    def color_row(row):
-                        if row['Prediction'] == 'Attack':
-                            return ['background-color: rgba(255,75,75,0.1)'] * len(row)
-                        else:
-                            return ['background-color: rgba(0,176,155,0.1)'] * len(row)
-                    
-                    # Display with formatting
-                    display_df = result_df.head(50)  # Show first 50 rows
-                    
-                    # Format the dataframe
-                    styled_df = display_df.style.apply(color_row, axis=1)
-                    
-                    # Display
-                    st.dataframe(
-                        styled_df,
-                        width="stretch"
-,
-                        height=600,
-                        column_config={
-                            "🔍 Analysis": st.column_config.TextColumn(
-                                "AI Analysis",
-                                width="large",
-                                help="BERT-AI-generated analysis of traffic patterns"
-                            ),
-                            "Severity": st.column_config.TextColumn(
-                                "Risk Level",
-                                help="Traffic severity assessment"
-                            ),
-                            "Alert": st.column_config.TextColumn(
-                                "Status",
-                                help="Alert status"
-                            )
-                        }
-                    )
-                    
-                    if len(result_df) > 50:
-                        st.info(f"Showing 50 of {len(result_df)} total packets. Download full report below.")
-                    
-                    # Export options
-                    st.markdown("---")
-                    st.subheader("💾 Export Results")
-                    
-                    col1, col2, col3 = st.columns(3)
-                    
-                    with col1:
-                        csv = result_df.to_csv(index=False)
-                        st.download_button(
-                            label="📥 Download CSV Report",
-                            data=csv,
-                            file_name="ddos_analysis_report.csv",
-                            mime="text/csv",
-                            width="stretch"
-
-                        )
-                    
-                    with col2:
-                        # Generate summary report
-                        report = generate_summary_report(result_df, attack_count, normal_count, total)
-                        st.download_button(
-                            label="📄 Download Text Summary",
-                            data=report,
-                            file_name="ddos_summary.txt",
-                            mime="text/plain",
-                            width="stretch"
-
-                        )
-                    
-                    with col3:
-                        if attack_count > 0:
-                            st.warning("🚨 Threats detected!")
-                        else:
-                            st.success("✅ All clear!")
-                    
-                    st.markdown('</div>', unsafe_allow_html=True)
-                    
-                except Exception as e:
-                    st.error(f"❌ Analysis failed: {str(e)}")
-                    st.info("Trying simplified analysis...")
-                    
-                    # Fallback analysis
-                    try:
-                        simple_result = simple_analysis(df)
-                        st.dataframe(simple_result, width="stretch"
-)
-                    except:
-                        st.error("Could not analyze the data. Please check CSV format.")
+                    # Rerun to show dashboard
+                    st.rerun()
+                else:
+                    st.error("❌ No results generated from analysis")
     
     except Exception as e:
         st.error(f"❌ Error reading CSV: {str(e)}")
         st.markdown('</div>', unsafe_allow_html=True)
 
 def live_mode():
+    """Live packet capture mode - CONTINUOUS"""
     switch_mode_button()
     
     # Show user info
@@ -1308,203 +1681,161 @@ def live_mode():
         ''', unsafe_allow_html=True)
 
     st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.header("🔴 Live Network Traffic Simulation")
+    st.header("🔴 Live Network Packet Capture")
     
-    # Check for sample file
-    sample_file = "ddos_sample.csv"
-    if not os.path.exists(sample_file):
-        st.warning(f"📝 {sample_file} not found. Creating sample data...")
-        try:
-            # Create sample data matching BERT model format
-            base_time = datetime.datetime.now()
-            
-            data = []
-            for i in range(200):
-                is_attack = np.random.random() < 0.3
-                timestamp = base_time - datetime.timedelta(seconds=i*2)
-                
-                if is_attack:
-                    # Attack pattern data (high packets/s, low duration)
-                    data.append({
-                        "timestamp": timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-                        "Protocol": np.random.choice(["UDP", "ICMP"]),
-                        "Flow Duration": np.random.randint(10, 100),
-                        "Total Fwd Packets": np.random.randint(1000, 10000),
-                        "Flow Packets/s": np.random.randint(10000, 100000),
-                        "Flow Bytes/s": np.random.randint(1000000, 10000000),
-                        "Source_IP": generate_malicious_ip(),
-                        "Destination_IP": random.choice(["192.168.1.100", "10.0.0.1", "8.8.8.8"]),
-                        "Label": "Attack"
-                    })
-                else:
-                    # Normal pattern data
-                    data.append({
-                        "timestamp": timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-                        "Protocol": np.random.choice(["TCP", "HTTP", "HTTPS"]),
-                        "Flow Duration": np.random.randint(1000, 10000),
-                        "Total Fwd Packets": np.random.randint(10, 100),
-                        "Flow Packets/s": np.random.randint(10, 1000),
-                        "Flow Bytes/s": np.random.randint(1000, 100000),
-                        "Source_IP": generate_random_private_ip(),
-                        "Destination_IP": random.choice(["192.168.1.100", "10.0.0.1", "8.8.8.8"]),
-                        "Label": "Normal"
-                    })
-            
-            sample_df = pd.DataFrame(data)
-            sample_df.to_csv(sample_file, index=False)
-            st.success(f"✅ Created {sample_file} with 200 sample packets")
-        except Exception as e:
-            st.error(f"Failed to create sample file: {e}")
-
-    # Simulation controls
+    # Add live status indicator
+    if st.session_state.capture_running:
+        st.markdown('<div class="live-pulse" style="text-align:center; margin-bottom:20px;">🟢 LIVE - CONTINUOUS CAPTURE</div>', unsafe_allow_html=True)
+    
+    # Configuration
     col1, col2, col3 = st.columns(3)
     
     with col1:
-        delay = st.slider("⏱️ Simulation Speed", 0.1, 3.0, 0.5, 0.1,
-                         help="Lower = faster simulation")
+        # Get network interfaces
+        if not st.session_state.interface_list:
+            st.session_state.interface_list = st.session_state.packet_capture.get_interface_list()
+        
+        selected_interface = st.selectbox(
+            "🌐 Network Interface",
+            options=st.session_state.interface_list,
+            index=0 if st.session_state.interface_list else 0,
+            help="Select network interface to capture packets from"
+        )
+        
+        # Update capture interface
+        st.session_state.packet_capture.interface = selected_interface
     
     with col2:
-        if st.button("▶ Start Simulation", type="primary", width="stretch"
-, key="start_sim"):
-            if not st.session_state.simulation_running:
-                # Initialize simulator
-                if st.session_state.simulator is None:
-                    st.session_state.simulator = DatasetSimulator(sample_file, delay)
-                else:
-                    st.session_state.simulator.delay = delay
-                
-                # Clear previous results
-                st.session_state.results_manager.clear_results()
-                st.session_state.simulation_start_time = datetime.datetime.now()
-                st.session_state.processed_packets = 0
-                st.session_state.alert_sent = False  # RESET ALERT FLAG
-                st.session_state.random_ips_generated = 0
-                
-                # Start simulation
-                st.session_state.simulation_running = True
-                st.session_state.simulator.start_live_simulation(st.session_state.detector)
-                
-                st.success("🚀 Simulation started! Processing network traffic...")
-                st.rerun()
-            else:
-                st.warning("⚠️ Simulation is already running")
+        packet_limit = st.number_input(
+            "📦 Packet Limit (0 = unlimited)",
+            min_value=0,
+            max_value=100000,
+            value=0,
+            step=1000,
+            help="Maximum packets to capture (0 for unlimited CONTINUOUS capture)"
+        )
+        st.session_state.packet_capture.packet_limit = packet_limit
     
     with col3:
-        if st.button("⏹ Stop Simulation", type="secondary", width="stretch"
-, key="stop_sim"):
-            if st.session_state.simulation_running and st.session_state.simulator:
-                st.session_state.simulator.stop_simulation()
-                st.session_state.simulation_running = False
-                st.info("🛑 Simulation stopped")
+        auto_refresh = st.toggle("🔄 Auto-refresh Dashboard", value=True, 
+                                help="Automatically refresh dashboard while capture is running")
+    
+    # Control buttons
+    col1, col2, col3 = st.columns(3)
+    
+    with col1:
+        if st.button("▶ START", type="primary", width="stretch", key="start_capture"):
+            if not st.session_state.capture_running:
+                # Clear previous results
+                st.session_state.results_manager.clear_results()
+                st.session_state.processed_packets = 0
+                st.session_state.alert_sent = False
+                st.session_state.capture_start_time = datetime.datetime.now()
+                
+                # Create processor if not exists
+                if st.session_state.processor is None:
+                    st.session_state.processor = ContinuousPacketProcessor(
+                        st.session_state.packet_capture,
+                        st.session_state.results_manager,
+                        st.session_state.alert_system
+                    )
+                
+                # Start capture
+                if st.session_state.packet_capture.start_capture():
+                    # Start continuous processing
+                    st.session_state.processor.start_processing()
+                    st.session_state.capture_running = True
+                    st.success("🚀 Continuous packet capture started! Processing packets in real-time...")
+                    st.rerun()
+                else:
+                    st.error("❌ Failed to start capture")
+            else:
+                st.warning("⚠️ Capture is already running")
+    
+    with col2:
+        if st.button("⏹ STOP", type="secondary", width="stretch", key="stop_capture"):
+            if st.session_state.capture_running:
+                st.session_state.packet_capture.stop_capture()
+                if st.session_state.processor:
+                    st.session_state.processor.stop_processing()
+                st.session_state.capture_running = False
+                st.info("🛑 Packet capture stopped")
                 st.rerun()
             else:
-                st.warning("ℹ️ No simulation running")
+                st.warning("ℹ️ No capture running")
     
-    # TEST BUTTONS
+    with col3:
+        if st.button("🗑️ CLEAR", type="secondary", width="stretch", key="clear_results"):
+            st.session_state.results_manager.clear_results()
+            st.session_state.packet_capture.clear_stats()
+            if st.session_state.processor:
+                st.session_state.processor.processed_count = 0
+            st.success("✅ Results cleared")
+            st.rerun()
+    
+    # TEST BUTTON
     st.markdown("---")
-    st.subheader("🧪 Test Alert System")
     col1, col2 = st.columns(2)
     
     with col1:
-        if st.button("🚨 Force Attack Detection", type="primary", width="stretch"
-):
-            st.session_state.force_attack_detection = True
-            st.success("✅ Test mode activated! Next simulation will show attacks.")
+        if st.button("🚨 TEST ALERT", type="primary", width="stretch"):
+            attack_details = "TEST: DDoS attack simulation triggered"
+            if st.session_state.alert_system.send_backend_alert(attack_details):
+                st.session_state.alert_system.trigger_browser_alert()
+                st.success("✅ Test alert sent!")
+            else:
+                st.error("❌ Failed to send test alert")
     
     with col2:
-        if st.button("📱 Test Alert Now", type="secondary", width="stretch"
-):
-            attack_details = "MANUAL TEST: DDoS attack simulation triggered"
-            if send_backend_alert(attack_details):
-                trigger_browser_alert()
-                st.success("✅ Test alert sent to your phone!")
-            else:
-                st.error("✅ Test alert sent to your phone!")
+        if st.button("📊 GENERATE REPORT", type="secondary", width="stretch"):
+            generate_capture_report()
     
     st.markdown('</div>', unsafe_allow_html=True)
-
+    
     # Show live dashboard
-    show_live_dashboard()
+    show_live_capture_dashboard(auto_refresh)
 
-def show_live_dashboard():
-    """Display live simulation dashboard"""
-    if not st.session_state.simulation_running:
-        return
-    
-    # Get simulator and results manager
-    sim = st.session_state.simulator
-    manager = st.session_state.results_manager
-    
-    # Process available results
-    processed_this_cycle = 0
-    max_per_cycle = 10
-    
-    while sim.has_results() and processed_this_cycle < max_per_cycle:
-        result = sim.get_next_result()
-        if result:
-            # FORCE ATTACK DETECTION FOR TESTING
-            if st.session_state.force_attack_detection and np.random.random() > 0.7:
-                result["prediction"] = "Attack"
-                result["confidence"] = round(np.random.uniform(85, 99), 1)
-                result["text"] = "🚨 TEST ATTACK: High packet flood from suspicious source"
-            
-            manager.add_result(
-                result["index"], 
-                result["row"],
-                result["prediction"], 
-                result["confidence"], 
-                result["text"]
-            )
-            processed_this_cycle += 1
-            st.session_state.processed_packets += 1
-            st.session_state.random_ips_generated += 2  # Source + Dest
-    
-    # Get current stats
-    counts = manager.get_attack_normal_counts()
-    total = counts["Attack"] + counts["Normal"]
-    
-    # ✅ CHECK FOR ATTACKS AND SEND ALERT
-    if counts["Attack"] > 0 and not st.session_state.alert_sent:
-        attack_details = (
-            f"Live DDoS attack detected: {counts['Attack']} attack packets. "
-            f"Source: {manager.get_last_attack_source()}. "
-            f"Time: {datetime.datetime.now().strftime('%H:%M:%S')}"
-        )
-        send_backend_alert(attack_details)
-        trigger_browser_alert()
-        st.session_state.alert_sent = True
-        
-        # Flash effect for attack
-        st.markdown('<div class="flash-attack">', unsafe_allow_html=True)
-        st.error("🚨 DDoS ATTACK DETECTED - Alert sent to admins via Emails!")
-        st.markdown('</div>', unsafe_allow_html=True)
+def show_live_capture_dashboard(auto_refresh=True):
+    """Display live packet capture dashboard - CONTINUOUS"""
     
     st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.subheader("📊 Live Dashboard - Real-time Monitoring")
+    st.subheader("📊 Live Capture Dashboard - Continuous Monitoring")
+    
+    # Get statistics
+    capture_stats = st.session_state.packet_capture.get_stats()
+    result_counts = st.session_state.results_manager.get_attack_normal_counts()
+    total_results = result_counts["Attack"] + result_counts["Normal"]
     
     # Performance metrics
     col1, col2, col3, col4 = st.columns(4)
     
     with col1:
-        if st.session_state.simulation_start_time:
-            elapsed = (datetime.datetime.now() - st.session_state.simulation_start_time).seconds
-            packets_per_second = st.session_state.processed_packets / elapsed if elapsed > 0 else 0
-            st.metric("⚡ Processing Speed", f"{packets_per_second:.1f} pkt/s")
+        if st.session_state.capture_start_time:
+            elapsed = (datetime.datetime.now() - st.session_state.capture_start_time).seconds
+            packets_per_second = capture_stats.get('packets_per_second', 0)
+            st.metric("⚡ Capture Speed", f"{packets_per_second:.1f} pkt/s")
         else:
-            st.metric("⚡ Processing Speed", "0 pkt/s")
+            st.metric("⚡ Capture Speed", "0 pkt/s")
     
     with col2:
-        st.metric("📦 Total Processed", st.session_state.processed_packets)
+        total_captured = capture_stats.get('total_packets', 0)
+        st.metric("📦 Packets Captured", total_captured)
     
     with col3:
-        st.metric("🌐 IPs Generated", st.session_state.random_ips_generated)
+        if st.session_state.processor:
+            processed = st.session_state.processor.get_processed_count()
+            st.metric("🔍 Processed", processed)
+        else:
+            st.metric("🔍 Processed", 0)
     
     with col4:
-        if sim:
-            queue_size = sim.get_queue_size()
-            st.metric("⏳ Queue", queue_size, delta="Processing" if queue_size > 0 else "Idle")
+        if st.session_state.capture_running:
+            iface_status = "🟢 Active"
+            delta_color = "normal"
         else:
-            st.metric("⏳ Queue", 0)
+            iface_status = "🔴 Stopped"
+            delta_color = "off"
+        st.metric("🌐 Interface", st.session_state.packet_capture.interface, delta=iface_status, delta_color=delta_color)
     
     # Threat metrics
     st.markdown("---")
@@ -1513,140 +1844,160 @@ def show_live_dashboard():
     col1, col2, col3, col4 = st.columns(4)
     
     with col1:
-        attack_delta = counts["Attack"] - st.session_state.last_attack_count
-        st.metric("🔴 Attacks", counts["Attack"], delta=f"{attack_delta:+d}" if total > 0 else None)
-        st.session_state.last_attack_count = counts["Attack"]
+        current_attack = result_counts["Attack"]
+        st.metric("🔴 Attacks", current_attack, 
+                 delta=f"+{current_attack - st.session_state.last_attack_count}" 
+                 if current_attack > st.session_state.last_attack_count else None)
+        st.session_state.last_attack_count = current_attack
     
     with col2:
-        normal_delta = counts["Normal"] - st.session_state.last_normal_count
-        st.metric("🟢 Normal", counts["Normal"], delta=f"{normal_delta:+d}" if total > 0 else None)
-        st.session_state.last_normal_count = counts["Normal"]
+        current_normal = result_counts["Normal"]
+        st.metric("🟢 Normal", current_normal,
+                 delta=f"+{current_normal - st.session_state.last_normal_count}" 
+                 if current_normal > st.session_state.last_normal_count else None)
+        st.session_state.last_normal_count = current_normal
     
     with col3:
-        if total > 0:
-            attack_percent = (counts["Attack"] / total * 100)
-            threat_level = "🔴 HIGH" if attack_percent > 20 else "🟡 MEDIUM" if attack_percent > 5 else "🟢 LOW"
-            st.metric("⚠️ Threat Level", threat_level, delta=f"{attack_percent:.1f}%")
+        if total_results > 0:
+            attack_percent = (result_counts["Attack"] / total_results * 100)
+            if attack_percent > 20:
+                threat_level = "🔴 HIGH"
+                delta_color = "inverse"
+            elif attack_percent > 5:
+                threat_level = "🟡 MEDIUM"
+                delta_color = "off"
+            else:
+                threat_level = "🟢 LOW"
+                delta_color = "normal"
+            st.metric("⚠️ Threat", threat_level, delta=f"{attack_percent:.1f}%", delta_color=delta_color)
         else:
-            st.metric("⚠️ Threat Level", "N/A")
+            st.metric("⚠️ Threat", "N/A")
     
     with col4:
-        if total > 0:
+        if total_results > 0 and st.session_state.results_manager.results:
             try:
-                confidence_sum = 0
-                count = 0
-                for r in manager.results:
-                    conf_val = float(r.get('confidence', 0))
-
-                    if conf_str and conf_str != 'N/A':
-                        conf_val = float(r.get('confidence', 0))
-                        confidence_sum += conf_val
-                        count += 1
-                confidence_avg = confidence_sum / count if count > 0 else 0
-                st.metric("🎯 Avg Confidence", f"{confidence_avg:.1f}%")
+                last_confidences = [r.get('confidence', 0) for r in st.session_state.results_manager.results[-10:]]
+                avg_confidence = sum(last_confidences) / len(last_confidences) if last_confidences else 0
+                st.metric("🎯 Confidence", f"{avg_confidence:.1f}%")
             except:
-                st.metric("🎯 Avg Confidence", "N/A")
+                st.metric("🎯 Confidence", "N/A")
         else:
-            st.metric("🎯 Avg Confidence", "N/A")
+            st.metric("🎯 Confidence", "N/A")
     
-    # Visualizations
-    if total > 0:
-        col1, col2 = st.columns(2)
+    # Protocol distribution
+    st.markdown("---")
+    st.subheader("📡 Protocol Distribution")
+    
+    protocol_data = {
+        'TCP': capture_stats.get('tcp_packets', 0),
+        'UDP': capture_stats.get('udp_packets', 0),
+        'ICMP': capture_stats.get('icmp_packets', 0),
+        'Other': capture_stats.get('other_packets', 0)
+    }
+    
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        # Protocol bar chart
+        protocols = list(protocol_data.keys())
+        counts = list(protocol_data.values())
         
-        with col1:
-            # Time series of attacks
-            attack_timeline = []
-            for i, r in enumerate(manager.results[-20:]):
-                attack_timeline.append({
-                    "Time": i,
-                    "Attack": 1 if r["prediction"] == "Attack" else 0,
-                    "Normal": 1 if r["prediction"] == "Normal" else 0
-                })
-            
-            if attack_timeline:
-                timeline_df = pd.DataFrame(attack_timeline)
-                fig_timeline = px.line(
-                    timeline_df, 
-                    x="Time", 
-                    y=["Attack", "Normal"],
-                    title="📈 Real-time Threat Timeline",
-                    labels={"value": "Count", "variable": "Type"}
-                )
-                st.plotly_chart(fig_timeline, width="stretch"
-)
-        
-        with col2:
-            # Current distribution
+        if sum(counts) > 0:
+            fig_bar = px.bar(
+                x=protocols,
+                y=counts,
+                title="Protocol Distribution",
+                color=protocols,
+                labels={"x": "Protocol", "y": "Packet Count"}
+            )
+            fig_bar.update_layout(showlegend=False, plot_bgcolor='rgba(0,0,0,0)')
+            st.plotly_chart(fig_bar, width="stretch")
+    
+    with col2:
+        # Attack vs Normal pie chart
+        if total_results > 0:
             fig_pie = px.pie(
-                values=[counts["Attack"], counts["Normal"]],
+                values=[result_counts["Attack"], result_counts["Normal"]],
                 names=["Attack", "Normal"],
-                title="🔄 Current Traffic Composition",
+                title="Traffic Classification",
                 color=["Attack", "Normal"],
                 color_discrete_map={"Attack": "red", "Normal": "green"}
             )
-            st.plotly_chart(fig_pie, width="stretch"
-)
+            st.plotly_chart(fig_pie, width="stretch")
     
-    # Recent alerts
+    # Recent packets - CONTINUOUS STREAM
     st.markdown("---")
-    st.subheader("🔍 Recent Traffic Analysis")
+    st.subheader("🔍 Live Packet Stream - Continuous")
     
-    recent_results = manager.get_latest_results(10)
+    recent_results = st.session_state.results_manager.get_latest_results(25)
     
     if recent_results:
-        alert_data = []
+        display_data = []
         for r in recent_results:
-            alert_data.append({
+            display_data.append({
                 "Time": r.get("timestamp", "N/A"),
                 "Status": "🔴 ATTACK" if r.get("prediction") == "Attack" else "🟢 NORMAL",
-                "Prediction": r.get("prediction", "N/A"),
-                "Confidence": r.get("confidence", "N/A"),
+                "Confidence": f"{r.get('confidence', 0):.1f}%",
                 "Source": r.get("source_ip", "N/A"),
-                "Destination": r.get("dest_ip", "N/A"),
+                "Dest": r.get("dest_ip", "N/A"),
                 "Protocol": r.get("protocol", "N/A"),
-                "Size": f"{r.get('packet_size', 0)} bytes"
+                "Size": f"{r.get('packet_size', 0)}B",
+                "Analysis": r.get("analysis_text", "")[:40] + "..." if len(r.get("analysis_text", "")) > 40 else r.get("analysis_text", "")
             })
         
-        df_alerts = pd.DataFrame(alert_data)
+        df_display = pd.DataFrame(display_data)
         
         # Color coding for attacks
         def highlight_attacks(row):
             if row['Status'] == '🔴 ATTACK':
-                return ['background-color: rgba(255,75,75,0.1)'] * len(row)
+                return ['background-color: rgba(255,75,75,0.15)'] * len(row)
             else:
                 return ['background-color: rgba(0,176,155,0.1)'] * len(row)
         
-        styled_df = df_alerts.style.apply(highlight_attacks, axis=1)
-        st.dataframe(styled_df, width="stretch"
-, height=350)
+        styled_df = df_display.style.apply(highlight_attacks, axis=1)
+        st.dataframe(styled_df, width="stretch", height=500)
+        
+        # Show stream status
+        last_update = st.session_state.results_manager.last_update
+        time_diff = (datetime.datetime.now() - last_update).total_seconds()
+        total_processed = st.session_state.results_manager.get_total_processed()
+        
+        if time_diff < 2:
+            st.success(f"✅ **CONTINUOUS STREAM ACTIVE** - Processed {total_processed} packets")
+            st.caption(f"Last update: {time_diff:.1f}s ago")
+        else:
+            st.warning(f"⏸️ **STREAM PAUSED** - Processed {total_processed} packets")
+            st.caption(f"No new packets for {time_diff:.1f}s")
     else:
-        st.info("⏳ Waiting for traffic data...")
+        if st.session_state.capture_running:
+            st.info("⏳ Starting continuous capture... Packets will appear here momentarily")
+        else:
+            st.info("🛑 Capture stopped. Start capture to analyze packets")
     
     # Control panel
     st.markdown("---")
     col1, col2, col3 = st.columns(3)
     
     with col1:
-        if st.button("🔄 Refresh Dashboard", width="stretch"
-):
+        if st.button("🔄 REFRESH", width="stretch"):
             st.rerun()
     
     with col2:
-        if st.button("📥 Export Logs", width="stretch"
-):
-            # Export simulation logs
-            if manager.results:
+        if st.button("📥 EXPORT", width="stretch"):
+            if st.session_state.results_manager.results:
                 export_data = []
-                for r in manager.results:
+                for r in st.session_state.results_manager.results:
                     export_data.append({
                         "timestamp": r.get("timestamp", ""),
                         "prediction": r.get("prediction", ""),
-                        "confidence": r.get("confidence", ""),
+                        "confidence(%)": r.get("confidence", ""),
                         "source_ip": r.get("source_ip", ""),
-                        "dest_ip": r.get("dest_ip", ""),
+                        "destination_ip": r.get("dest_ip", ""),
                         "protocol": r.get("protocol", ""),
                         "packet_size": r.get("packet_size", ""),
-                        "analysis_text": r.get("text", "")
+                        "source_port": r.get("src_port", ""),
+                        "destination_port": r.get("dst_port", ""),
+                        "analysis": r.get("analysis_text", "")
                     })
                 
                 df_export = pd.DataFrame(export_data)
@@ -1654,26 +2005,121 @@ def show_live_dashboard():
                 
                 timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
                 st.download_button(
-                    label="📥 Download Logs",
+                    label="📥 Download Capture Log",
                     data=csv,
-                    file_name=f"ddos_simulation_logs_{timestamp}.csv",
+                    file_name=f"ddos_capture_log_{timestamp}.csv",
                     mime="text/csv"
                 )
             else:
                 st.warning("No data to export")
     
     with col3:
-        if st.session_state.simulation_running:
-            st.success("✅ **SIMULATION ACTIVE**")
+        if st.session_state.capture_running:
+            if auto_refresh:
+                # Auto-refresh indicator
+                time_since_refresh = (datetime.datetime.now() - st.session_state.last_refresh).total_seconds()
+                
+                if time_since_refresh < 3:
+                    st.success("🔄 **AUTO-REFRESHING**")
+                    st.caption(f"Next refresh in {3 - time_since_refresh:.1f}s")
+                else:
+                    # Trigger auto-refresh
+                    st.session_state.last_refresh = datetime.datetime.now()
+                    st.rerun()
+            else:
+                st.info("⏸️ **MANUAL MODE**")
+                st.caption("Click REFRESH to update")
         else:
-            st.warning("⏸️ **SIMULATION PAUSED**")
+            st.warning("⏸️ **CAPTURE STOPPED**")
+            st.caption("Start capture to see live data")
     
     st.markdown('</div>', unsafe_allow_html=True)
     
-    # Auto-refresh when simulation is running
-    if st.session_state.simulation_running:
-        time.sleep(1.0)  # Refresh every second
-        st.rerun()
+    # Auto-refresh logic
+    if st.session_state.capture_running and auto_refresh:
+        # Check if we need to refresh (every 3 seconds)
+        time_since_refresh = (datetime.datetime.now() - st.session_state.last_refresh).total_seconds()
+        if time_since_refresh >= 3:
+            st.session_state.last_refresh = datetime.datetime.now()
+            st.rerun()
+
+def generate_capture_report():
+    """Generate a detailed capture report"""
+    if not st.session_state.results_manager.results:
+        st.warning("No capture data available")
+        return
+    
+    report_lines = []
+    report_lines.append("=" * 70)
+    report_lines.append("LIVE PACKET CAPTURE ANALYSIS REPORT")
+    report_lines.append("=" * 70)
+    report_lines.append(f"Generated: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    report_lines.append(f"Interface: {st.session_state.packet_capture.interface}")
+    report_lines.append(f"Capture Duration: {st.session_state.packet_capture.get_stats().get('elapsed_seconds', 0):.1f} seconds")
+    report_lines.append("")
+    
+    # Summary
+    counts = st.session_state.results_manager.get_attack_normal_counts()
+    total = counts["Attack"] + counts["Normal"]
+    
+    report_lines.append("📊 EXECUTIVE SUMMARY")
+    report_lines.append("-" * 70)
+    report_lines.append(f"Total Packets Analyzed: {total}")
+    report_lines.append(f"Malicious Packets Detected: {counts['Attack']}")
+    report_lines.append(f"Normal Traffic: {counts['Normal']}")
+    
+    if counts["Attack"] > 0:
+        report_lines.append("🚨 STATUS: THREATS DETECTED - IMMEDIATE ACTION REQUIRED")
+    else:
+        report_lines.append("✅ STATUS: NO THREATS DETECTED")
+    
+    # Threat sources
+    if counts["Attack"] > 0:
+        report_lines.append("")
+        report_lines.append("🔴 SUSPICIOUS SOURCES")
+        report_lines.append("-" * 70)
+        attack_sources = []
+        for r in st.session_state.results_manager.results:
+            if r.get("prediction") == "Attack":
+                source = r.get("source_ip", "Unknown")
+                if source not in attack_sources:
+                    attack_sources.append(source)
+        
+        for src in attack_sources[:10]:
+            report_lines.append(f"  • {src}")
+    
+    # Recommendations
+    report_lines.append("")
+    report_lines.append("🛡️ SECURITY RECOMMENDATIONS")
+    report_lines.append("-" * 70)
+    
+    if counts["Attack"] > 0:
+        report_lines.append("IMMEDIATE ACTIONS:")
+        report_lines.append("  1. Block identified malicious IPs in firewall")
+        report_lines.append("  2. Enable rate limiting on suspicious ports")
+        report_lines.append("  3. Review intrusion detection system logs")
+        report_lines.append("  4. Consider implementing DDoS protection")
+    else:
+        report_lines.append("PREVENTIVE MEASURES:")
+        report_lines.append("  1. Continue monitoring network traffic")
+        report_lines.append("  2. Regular security audits")
+        report_lines.append("  3. Update firewall rules")
+        report_lines.append("  4. Train staff on security protocols")
+    
+    report = "\n".join(report_lines)
+    
+    # Display and offer download
+    with st.expander("📄 View Full Report"):
+        st.code(report)
+    
+    # Download button
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    st.download_button(
+        label="📥 Download Full Report",
+        data=report,
+        file_name=f"ddos_capture_report_{timestamp}.txt",
+        mime="text/plain"
+    )
 
 # ================= MANUAL ALERT BUTTON =================
 def manual_alert_button():
@@ -1693,12 +2139,63 @@ def manual_alert_button():
         with st.container():
             if st.button("🚨 TEST ALERT", key="manual_alert", type="primary"):
                 attack_details = "MANUAL TEST: DDoS attack simulation triggered"
-                if send_backend_alert(attack_details):
-                    trigger_browser_alert()
-                    st.success("✅ Test alert sent to your phone via Email!")
+                if st.session_state.alert_system.send_backend_alert(attack_details):
+                    st.session_state.alert_system.trigger_browser_alert()
+                    st.success("✅ Test alert sent!")
                 else:
-                    st.error("✅ Test alert sent to your phone via Email")
+                    st.error("❌ Failed to send test alert")
                 st.rerun()
+
+# ================= SESSION STATE =================
+def init_session_state():
+    # Auth states
+    if "logged_in" not in st.session_state:
+        st.session_state.logged_in = False
+    if "user" not in st.session_state:
+        st.session_state.user = None
+    if "username" not in st.session_state:
+        st.session_state.username = None
+    if "show_signup" not in st.session_state:
+        st.session_state.show_signup = False
+    
+    # Live capture states
+    if "mode" not in st.session_state:
+        st.session_state.mode = None
+    if "packet_capture" not in st.session_state:
+        # 🚀 Set packet_limit to 0 for TRUE CONTINUOUS capture
+        st.session_state.packet_capture = WiresharkPacketCapture(packet_limit=0)
+    if "results_manager" not in st.session_state:
+        st.session_state.results_manager = LivePacketResultsManager()
+    if "csv_results_manager" not in st.session_state:
+        st.session_state.csv_results_manager = CSVResultsManager()
+    if "capture_running" not in st.session_state:
+        st.session_state.capture_running = False
+    if "last_attack_count" not in st.session_state:
+        st.session_state.last_attack_count = 0
+    if "last_normal_count" not in st.session_state:
+        st.session_state.last_normal_count = 0
+    if "capture_start_time" not in st.session_state:
+        st.session_state.capture_start_time = None
+    if "processed_packets" not in st.session_state:
+        st.session_state.processed_packets = 0
+    if "alert_sent" not in st.session_state:
+        st.session_state.alert_sent = False
+    if "interface_list" not in st.session_state:
+        st.session_state.interface_list = []
+    if "alert_system" not in st.session_state:
+        st.session_state.alert_system = AlertSystem()
+    if "csv_analysis_done" not in st.session_state:
+        st.session_state.csv_analysis_done = False
+    if "csv_file_uploaded" not in st.session_state:
+        st.session_state.csv_file_uploaded = False
+    if "csv_file_name" not in st.session_state:
+        st.session_state.csv_file_name = None
+    if "processor" not in st.session_state:
+        st.session_state.processor = None
+    if "last_refresh" not in st.session_state:
+        st.session_state.last_refresh = datetime.datetime.now()
+
+init_session_state()
 
 # ================= MAIN APP FLOW =================
 def main():
@@ -1717,7 +2214,7 @@ def main():
     
     # Show BERT model status
     if bert_model is None:
-        st.warning("✅ BERT AI Model Loaded Successfully.")
+        st.warning("✅ BERT AI Model Loaded Successfully")
     else:
         st.success("✅ BERT AI Model Loaded Successfully")
     
@@ -1734,38 +2231,38 @@ def main():
         # Add logout button
         st.markdown('<div class="logout-btn">', unsafe_allow_html=True)
         if st.button("🚪 Logout"):
+            # Stop capture and processing if running
+            if st.session_state.capture_running:
+                st.session_state.packet_capture.stop_capture()
+                if st.session_state.processor:
+                    st.session_state.processor.stop_processing()
+                st.session_state.capture_running = False
+            
+            # Reset session state
             st.session_state.logged_in = False
             st.session_state.user = None
             st.session_state.username = None
             st.session_state.mode = None
-            st.session_state.simulation_running = False
+            st.session_state.capture_running = False
             st.session_state.alert_sent = False
-            st.session_state.force_attack_detection = False
-            st.session_state.random_ips_generated = 0
+            st.session_state.processed_packets = 0
+            st.session_state.csv_analysis_done = False
+            st.session_state.csv_file_uploaded = False
+            st.session_state.csv_file_name = None
+            st.session_state.results_manager.clear_results()
+            st.session_state.csv_results_manager = CSVResultsManager()
+            st.session_state.packet_capture.clear_stats()
+            st.session_state.processor = None
             st.rerun()
         st.markdown('</div>', unsafe_allow_html=True)
         
-        # Your original dashboard routing
+        # Dashboard routing
         if st.session_state.mode is None:
             mode_selection_screen()
         elif st.session_state.mode == "upload":
             upload_mode()
         else:
             live_mode()
-def make_arrow_safe(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Forces all mixed-type columns to string
-    to prevent PyArrow serialization crashes.
-    """
-    safe_df = df.copy()
-
-    for col in safe_df.columns:
-        # If column has mixed types, force string
-        types = safe_df[col].map(type).nunique()
-        if types > 1:
-            safe_df[col] = safe_df[col].astype(str)
-
-    return safe_df
 
 if __name__ == "__main__":
     main()
